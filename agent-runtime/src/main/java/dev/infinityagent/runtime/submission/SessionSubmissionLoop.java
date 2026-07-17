@@ -1,0 +1,443 @@
+package dev.infinityagent.runtime.submission;
+
+import dev.infinityagent.logging.InfinityLogger;
+import dev.infinityagent.runtime.api.RunTurnCommand;
+import dev.infinityagent.runtime.cancellation.TaskAbortReason;
+import dev.infinityagent.runtime.event.EventPayloads;
+import dev.infinityagent.runtime.scheduler.ActiveTaskHandle;
+import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
+import dev.infinityagent.runtime.scheduler.TaskHandle;
+import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.domain.transcript.AgentItemType;
+import dev.infinityagent.domain.task.AgentTask;
+import dev.infinityagent.domain.task.TaskStatus;
+import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.task.QueuedInput;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+
+/**
+ * 串行化同一 Thread 的用户输入、中断和 Steer 操作。
+ */
+public final class SessionSubmissionLoop implements AutoCloseable {
+    private static final InfinityLogger LOGGER = InfinityLogger.getLogger(SessionSubmissionLoop.class);
+
+    private final UUID threadId;
+    private final AgentStateStore stateStore;
+    private final AgentTaskScheduler scheduler;
+    private final Function<RunTurnCommand, AgentTask> taskFactory;
+    private final Clock clock;
+    private final ArrayBlockingQueue<Operation> queue;
+    private final ExecutorService dispatcher;
+    private final AtomicBoolean closed = new AtomicBoolean();
+
+    /**
+     * 为一个 Thread 创建有界单线程提交循环并立即启动分发器。
+     *
+     * @param threadId 会话标识
+     * @param stateStore 持久化状态端口
+     * @param scheduler 任务调度器
+     * @param taskFactory 新任务持久化工厂
+     * @param clock 统一时钟
+     * @param capacity Thread 级输入队列容量
+     */
+    public SessionSubmissionLoop(
+            UUID threadId,
+            AgentStateStore stateStore,
+            AgentTaskScheduler scheduler,
+            Function<RunTurnCommand, AgentTask> taskFactory,
+            Clock clock,
+            int capacity
+    ) {
+        this.threadId = Objects.requireNonNull(threadId, "threadId must not be null");
+        this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
+        this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
+        this.taskFactory = Objects.requireNonNull(taskFactory, "taskFactory must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be positive");
+        }
+        this.queue = new ArrayBlockingQueue<>(capacity, true);
+        this.dispatcher = Executors.newSingleThreadExecutor(
+                Thread.ofVirtual().name("infinity-agent-session-" + threadId, 0).factory()
+        );
+        this.dispatcher.submit(this::dispatchLoop);
+    }
+    /**
+     * 提交用户输入，并同步等待提交循环决定 START 或 STEER。
+     *
+     * @param command 用户输入命令
+     * @return 提交回执
+     */
+    public SubmissionReceipt submit(RunTurnCommand command) {
+        Objects.requireNonNull(command, "command must not be null");
+        if (!threadId.equals(command.threadId())) {
+            throw new IllegalArgumentException("command belongs to another thread");
+        }
+        CompletableFuture<SubmissionReceipt> reply = new CompletableFuture<>();
+        offer(new SubmitOperation(command, reply));
+        return join(reply);
+    }
+    /**
+     * 将中断操作排入与用户输入相同的有序队列。
+     *
+     * @param reason 中断原因
+     * @return 找到活动任务并写入中断请求时返回 {@code true}
+     */
+    public boolean interrupt(TaskAbortReason reason) {
+        Objects.requireNonNull(reason, "reason must not be null");
+        CompletableFuture<Boolean> reply = new CompletableFuture<>();
+        offer(new InterruptOperation(reason, reply));
+        return join(reply);
+    }
+
+    /**
+     * 将操作写入有界队列，并在关闭或容量耗尽时快速失败。
+     *
+     * @param operation 待分发操作
+     */
+    private void offer(Operation operation) {
+        if (closed.get()) {
+            throw new IllegalStateException("submission loop is closed");
+        }
+        if (!queue.offer(operation)) {
+            throw new RejectedExecutionException(
+                    "Thread submission queue is full: " + threadId
+            );
+        }
+    }
+
+    /**
+     * 在单一虚拟线程中顺序处理提交、中断和停止操作。
+     *
+     * <p>单线程只保证当前 JVM 内的操作顺序；跨节点活动任务判断仍通过持久化条件写
+     * 和任务 Lease 裁决。</p>
+     */
+    private void dispatchLoop() {
+        while (!closed.get()) {
+            try {
+                Operation operation = queue.take();
+                if (operation instanceof StopOperation) {
+                    return;
+                }
+                if (operation instanceof SubmitOperation submit) {
+                    processSubmit(submit);
+                } else if (operation instanceof InterruptOperation interrupt) {
+                    processInterrupt(interrupt);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (RuntimeException unexpected) {
+                LOGGER.error(
+                        "infinity.agent.submission_loop.failed",
+                        threadId,
+                        null,
+                        null,
+                        unexpected
+                );
+            }
+        }
+    }
+
+    /**
+     * 解析用户输入应当启动新 Turn 还是作为 Steer 注入活动 Turn。
+     *
+     * <p>该方法只在当前 Thread 的单线程提交循环中执行，因此活动任务检查、Steer
+     * 入队和新任务分配具有稳定顺序；跨 JVM 竞争仍由存储层条件写入裁决。</p>
+     */
+    private void processSubmit(SubmitOperation operation) {
+        AgentTask allocatedTask = null;
+        try {
+            UUID submissionId = UUID.randomUUID();
+            // 最多重读一次活动任务：第一次 Steer 失败可能只是目标任务恰好完成。
+            // 第二次仍无活动任务后才创建新 Turn，防止竞态造成重复分配。
+            for (int resolutionAttempt = 0; resolutionAttempt < 2; resolutionAttempt++) {
+                Optional<ActiveTaskHandle> active = activeTaskForThread();
+                if (active.isEmpty()) {
+                    break;
+                }
+                ActiveTaskHandle target = active.orElseThrow();
+                if (tryCompleteSteer(operation, submissionId, target)) {
+                    return;
+                }
+
+                // 当前事务与任务完成发生竞态。对于本地任务，内存完成屏障可以给出确定结果；
+                // 对于远端租约拥有者，在分配新 Turn 前需要再次读取持久化状态。
+                // 这样既避免重复创建 Turn，也避免无限等待远端内存信号。
+                target.handle().localCompletion().ifPresent(CompletableFuture::join);
+            }
+
+            // 任务和 Turn 必须先持久化，再进入有界调度器，确保后续 Lease、事件和
+            // 错误都能关联稳定标识；准入失败会由 cancelRejectedAllocation 收口。
+            AgentTask task = taskFactory.apply(operation.command);
+            allocatedTask = task;
+            TaskHandle handle = scheduler.submit(task.id());
+            operation.reply.complete(new SubmissionReceipt(
+                    submissionId,
+                    threadId,
+                    task.turnId(),
+                    task.id(),
+                    SubmissionDisposition.STARTED,
+                    handle
+            ));
+        } catch (RuntimeException failure) {
+            if (allocatedTask != null) {
+                cancelRejectedAllocation(allocatedTask, failure);
+            }
+            operation.reply.completeExceptionally(failure);
+        }
+    }
+
+    /**
+     * 查询当前 Thread 的活动任务，优先返回包含本地完成屏障的句柄。
+     *
+     * @return 本地或远端活动任务
+     */
+    private Optional<ActiveTaskHandle> activeTaskForThread() {
+        Optional<ActiveTaskHandle> local = scheduler.activeTaskForThread(threadId);
+        if (local.isPresent()) {
+            return local;
+        }
+        return stateStore.findActiveTaskForThread(threadId)
+                .map(task -> new ActiveTaskHandle(
+                        task.id(),
+                        task.turnId(),
+                        TaskHandle.detached(task.id())
+                ));
+    }
+
+    /**
+     * 以条件写入方式把输入投递给仍处于活动状态的目标任务。
+     */
+    private boolean tryCompleteSteer(
+            SubmitOperation operation,
+            UUID submissionId,
+            ActiveTaskHandle target
+    ) {
+        Optional<QueuedInput> queued = stateStore.tryEnqueueInputForActiveTask(
+                submissionId,
+                threadId,
+                target.turnId(),
+                target.taskId(),
+                operation.command.userMessage(),
+                false,
+                clock.instant()
+        );
+        if (queued.isEmpty()) {
+            return false;
+        }
+        LOGGER.info(
+                "infinity.agent.input.steered",
+                threadId,
+                target.turnId(),
+                target.taskId(),
+                "submissionId=" + submissionId + " localOwner=" + target.handle().isLocal()
+        );
+        operation.reply.complete(new SubmissionReceipt(
+                submissionId,
+                threadId,
+                target.turnId(),
+                target.taskId(),
+                SubmissionDisposition.STEERED,
+                target.handle()
+        ));
+        return true;
+    }
+
+    /**
+     * 处理任务持久化之后、调度器准入之前发生的失败。
+     *
+     * <p>任务必须先获得持久化标识，才能参与租约和事件关联；有界调度器拒绝准入时，
+     * 必须显式取消本次分配，不能遗留会被恢复扫描误执行的孤儿排队任务。</p>
+     */
+    private void cancelRejectedAllocation(AgentTask task, RuntimeException failure) {
+        var now = clock.instant();
+        boolean cancelled = stateStore.compareAndSetTaskStatus(
+                task.id(),
+                java.util.Set.of(TaskStatus.CREATED, TaskStatus.QUEUED),
+                TaskStatus.CANCELLED,
+                now
+        );
+        if (!cancelled) {
+            return;
+        }
+        stateStore.updateTurnStatus(task.turnId(), TurnStatus.CANCELLED, now);
+        stateStore.appendItem(
+                UUID.randomUUID(),
+                task.threadId(),
+                task.turnId(),
+                task.id(),
+                null,
+                AgentItemType.TASK_REJECTED,
+                EventPayloads.error(
+                        "TASK_ADMISSION_REJECTED",
+                        failure instanceof RejectedExecutionException
+                                ? "Runtime admission capacity is exhausted"
+                                : "Runtime task admission failed"
+                ),
+                now
+        );
+    }
+
+    /**
+     * 处理中断操作；优先通知本地 Lease Owner，否则写入跨节点中断状态。
+     */
+    private void processInterrupt(InterruptOperation operation) {
+        try {
+            if (scheduler.interruptThread(threadId, operation.reason)) {
+                operation.reply.complete(true);
+                return;
+            }
+
+            AgentTask active = stateStore.findActiveTaskForThread(threadId).orElse(null);
+            if (active == null) {
+                operation.reply.complete(false);
+                return;
+            }
+            var now = clock.instant();
+            boolean requested = active.status() == TaskStatus.INTERRUPTING
+                    || stateStore.compareAndSetTaskStatus(
+                            active.id(),
+                            java.util.Set.of(
+                                    TaskStatus.CREATED,
+                                    TaskStatus.QUEUED,
+                                    TaskStatus.RUNNING,
+                                    TaskStatus.RECOVERING,
+                                    TaskStatus.WAITING_APPROVAL
+                            ),
+                            TaskStatus.INTERRUPTING,
+                            now
+                    );
+            if (requested) {
+                stateStore.appendItem(
+                        UUID.randomUUID(),
+                        active.threadId(),
+                        active.turnId(),
+                        active.id(),
+                        null,
+                        AgentItemType.TASK_CANCELLATION_REQUESTED,
+                        EventPayloads.cancellationRequested(
+                                operation.reason,
+                                "REMOTE_CONTROL_PLANE"
+                        ),
+                        now
+                );
+                LOGGER.warn(
+                        "infinity.agent.task.remote_cancellation_requested",
+                        active.threadId(),
+                        active.turnId(),
+                        active.id(),
+                        "reason=" + operation.reason.name()
+                );
+            }
+            operation.reply.complete(requested);
+        } catch (RuntimeException failure) {
+            operation.reply.completeExceptionally(failure);
+        }
+    }
+    /**
+     * 停止分发器，并让队列中尚未处理的操作以异常完成。
+     *
+     * <p>关闭操作幂等；已经进入调度器的任务由调度器自身负责中断和收尾。</p>
+     */
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        queue.offer(StopOperation.INSTANCE);
+        dispatcher.shutdownNow();
+        Operation operation;
+        while ((operation = queue.poll()) != null) {
+            operation.fail(new IllegalStateException("submission loop closed"));
+        }
+    }
+
+    /**
+     * 等待提交操作完成，并保留其 Runtime 异常类型。
+     *
+     * @param future 提交操作完成信号
+     * @param <T> 结果类型
+     * @return 操作结果
+     */
+    private static <T> T join(CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (CompletionException failure) {
+            Throwable cause = failure.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * Thread 级提交循环能够处理的封闭操作集合。
+     */
+    private sealed interface Operation permits SubmitOperation, InterruptOperation, StopOperation {
+        /**
+         * 当分发器关闭时通知等待方；无返回值的停止操作保持空实现。
+         *
+         * @param failure 关闭或分发异常
+         */
+        default void fail(RuntimeException failure) {
+        }
+    }
+
+    /**
+     * 封装一次用户输入提交及其异步回复。
+     */
+    private record SubmitOperation(
+            RunTurnCommand command,
+            CompletableFuture<SubmissionReceipt> reply
+    ) implements Operation {
+        /**
+         * 在提交循环关闭或分发失败时完成异常结果。
+         *
+         * @param failure 分发异常
+         */
+        @Override
+        public void fail(RuntimeException failure) {
+            reply.completeExceptionally(failure);
+        }
+    }
+
+    /**
+     * 封装一次 Thread 中断请求及其异步回复。
+     */
+    private record InterruptOperation(
+            TaskAbortReason reason,
+            CompletableFuture<Boolean> reply
+    ) implements Operation {
+        /**
+         * 在中断操作无法分发时完成异常结果。
+         *
+         * @param failure 分发异常
+         */
+        @Override
+        public void fail(RuntimeException failure) {
+            reply.completeExceptionally(failure);
+        }
+    }
+
+    /**
+     * 用于唤醒并终止分发循环的内部哨兵操作。
+     */
+    private enum StopOperation implements Operation {
+        /** 唯一停止哨兵实例。 */
+        INSTANCE
+    }
+}

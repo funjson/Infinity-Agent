@@ -1,0 +1,81 @@
+# control-plane
+
+## 1. 模块职责
+
+该模块是 Infinity Agent 的 Spring Boot 4 可运行入口，负责依赖组装、HTTP API、配置绑定、启动恢复和 Logback 输出。
+
+它不直接执行模型生成的 Shell 命令，也不实现 Runtime 状态机；所有执行逻辑必须通过 `agent-runtime`。
+
+## 2. 架构位置
+
+```text
+HTTP Client
+    │
+    ▼
+Controller
+    │
+    ▼
+AgentFacade
+    │
+    ▼
+AgentRuntime / AgentTaskScheduler / AgentHarness
+    │
+    ▼
+MySqlAgentStateStore
+```
+
+## 3. 包结构
+
+```text
+dev.infinityagent.controlplane
+├── InfinityAgentApplication
+├── api           REST 控制器和异常映射
+├── api.error     稳定业务异常
+├── application   应用服务边界
+├── bootstrap     启动恢复
+├── config        Spring Bean 和配置属性
+└── tool          阶段验收工具
+```
+
+## 4. 类说明
+
+| 类 | 职责 |
+|---|---|
+| `InfinityAgentApplication` | Spring Boot 4 启动入口。 |
+| `AgentRuntimeConfiguration` | 组装时钟、模型、工具目录、步骤工厂、模型运行时、工具运行时、Harness、Scheduler 和 Runtime。 |
+| `InfinityAgentRuntimeProperties` | 绑定 `infinity.agent.runtime` 配置并校验并发、Lease、重试和步骤预算。 |
+| `AgentFacade` | 为控制器提供创建 Thread、提交 Turn、查询任务、中断和恢复的应用服务。 |
+| `ThreadController` | 提供 Thread 创建、查询、提交 Turn 和 Item 查询接口。 |
+| `TaskController` | 提供 Task 查询和中断接口。 |
+| `RuntimeController` | 提供 Runtime 恢复扫描等运维接口。 |
+| `ApiExceptionHandler` | 把校验、资源不存在和准入错误映射为稳定 HTTP 响应，避免泄露内部异常。 |
+| `ThreadNotFoundException` | Thread 不存在的应用异常。 |
+| `TaskNotFoundException` | Task 不存在的应用异常。 |
+| `RuntimeRecoveryStartup` | 应用启动后触发失效 Lease 恢复扫描。 |
+| `EchoTool` | 使用 Jackson 3 `JsonMapper` 验证工具参数解析和模型可见错误。 |
+
+## 5. Spring Boot 4 与 Jackson 3
+
+V3 使用 Spring Boot 4 默认的 Jackson 3 API：
+
+```java
+import tools.jackson.databind.json.JsonMapper;
+```
+
+`AgentRuntimeConfiguration` 直接注入 `JsonMapper`，`EchoTool` 使用 `tools.jackson.databind.JsonNode` 和 `tools.jackson.core.JacksonException`。主代码中禁止重新引入 Boot 3 时代的 `com.fasterxml.jackson.databind.ObjectMapper`。
+
+## 6. 日志
+
+- 业务日志统一通过 `InfinityLogger`；
+- `logback-spring.xml` 定义控制台格式；
+- MDC 输出 `traceId`、`agentThreadId`、`turnId`、`taskId`、`stepId` 和 `toolCallId`；
+- Spring Boot Starter 提供 Logback 运行时后端。
+
+## 7. 启动方式
+
+```bash
+docker compose up -d mysql
+./mvnw -pl control-plane -am spring-boot:run
+```
+
+默认配置位于 `src/main/resources/application.yml`。

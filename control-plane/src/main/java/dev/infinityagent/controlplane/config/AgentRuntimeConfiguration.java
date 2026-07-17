@@ -1,0 +1,250 @@
+package dev.infinityagent.controlplane.config;
+
+import dev.infinityagent.controlplane.bootstrap.RuntimeRecoveryStartup;
+import dev.infinityagent.controlplane.tool.EchoTool;
+import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.fake.gateway.DeterministicModelGateway;
+import dev.infinityagent.runtime.harness.AgentHarness;
+import dev.infinityagent.runtime.config.AgentHarnessConfig;
+import dev.infinityagent.runtime.api.AgentRuntime;
+import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
+import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.harness.RegularSessionTask;
+import dev.infinityagent.runtime.support.Sleeper;
+import dev.infinityagent.runtime.step.StepContextFactory;
+import dev.infinityagent.runtime.tool.ToolCallRuntime;
+import dev.infinityagent.runtime.tool.ToolRegistry;
+import dev.infinityagent.runtime.step.WorldStateProvider;
+import dev.infinityagent.tool.AgentTool;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.time.Clock;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 组装 Agent Runtime、Harness、调度器、模型和测试工具 Bean。
+ */
+@Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(InfinityAgentRuntimeProperties.class)
+public class AgentRuntimeConfiguration {
+
+    /**
+     * 提供统一的 UTC 时钟，便于运行时测试替换和时间语义审计。
+     *
+     * @return UTC 时钟
+     */
+    @Bean
+    Clock agentClock() {
+        return Clock.systemUTC();
+    }
+
+    /**
+     * 把 Spring 配置转换为不依赖框架的 Runtime 配置对象。
+     *
+     * @param properties 外部配置属性
+     * @return Harness 配置
+     */
+    @Bean
+    AgentHarnessConfig agentHarnessConfig(InfinityAgentRuntimeProperties properties) {
+        return properties.toHarnessConfig();
+    }
+
+    /**
+     * 注册阶段三接入真实模型前使用的确定性模型网关。
+     *
+     * @return 确定性模型网关
+     */
+    @Bean
+    ModelGateway modelGateway() {
+        return new DeterministicModelGateway();
+    }
+
+    /**
+     * 注册固定世界状态提供器，用于隔离验证 Agent Harness。
+     *
+     * @return 世界状态提供器
+     */
+    @Bean
+    WorldStateProvider worldStateProvider() {
+        // V3 重点验证 Harness 语义；后续代码仓库阶段会替换为真实 Git/Workspace 快照。
+        return WorldStateProvider.fixed("v3-control-plane");
+    }
+
+    /**
+     * 创建工具执行虚拟线程池，并由 Spring 在容器关闭时统一释放。
+     *
+     * @return 工具执行器
+     */
+    @Bean(destroyMethod = "close")
+    ExecutorService toolExecutor() {
+        return Executors.newVirtualThreadPerTaskExecutor();
+    }
+
+    /**
+     * 注册阶段二验收使用的确定性回显工具。
+     *
+     * @param jsonMapper Spring Boot 4 默认提供的 Jackson 3 映射器
+     * @return 回显工具
+     */
+    @Bean
+    AgentTool echoTool(JsonMapper jsonMapper) {
+        return new EchoTool(jsonMapper);
+    }
+
+    /**
+     * 汇总所有工具 Bean，并校验工具名称唯一性。
+     *
+     * @param tools Spring 容器中的工具集合
+     * @return 工具注册表
+     */
+    @Bean
+    ToolRegistry toolRegistry(List<AgentTool> tools) {
+        return new ToolRegistry(tools);
+    }
+
+    /**
+     * 创建步骤快照工厂，固定每次模型采样的工具目录和世界状态。
+     *
+     * @param worldStateProvider 世界状态提供器
+     * @param toolRegistry 工具注册表
+     * @return 步骤上下文工厂
+     */
+    @Bean
+    StepContextFactory stepContextFactory(
+            WorldStateProvider worldStateProvider,
+            ToolRegistry toolRegistry
+    ) {
+        return new StepContextFactory(worldStateProvider, toolRegistry);
+    }
+
+    /**
+     * 创建带重试、退避和持久化事件的模型调用运行时。
+     *
+     * @param modelGateway 模型网关
+     * @param stateStore 状态存储
+     * @param clock 统一时钟
+     * @param config Harness 配置
+     * @return 模型调用运行时
+     */
+    @Bean
+    ModelInvocationRuntime modelInvocationRuntime(
+            ModelGateway modelGateway,
+            AgentStateStore stateStore,
+            Clock clock,
+            AgentHarnessConfig config
+    ) {
+        return new ModelInvocationRuntime(
+                modelGateway,
+                stateStore,
+                clock,
+                config.modelMaxRetries(),
+                config.retryInitialDelay(),
+                config.retryMaximumDelay(),
+                Sleeper.system()
+        );
+    }
+
+    /**
+     * 创建负责派发边界、并行栅栏和恢复账本的工具运行时。
+     *
+     * @param stateStore 状态存储
+     * @param worldStateProvider 世界状态提供器
+     * @param toolExecutor 工具执行器
+     * @param clock 统一时钟
+     * @return 工具调用运行时
+     */
+    @Bean
+    ToolCallRuntime toolCallRuntime(
+            AgentStateStore stateStore,
+            WorldStateProvider worldStateProvider,
+            ExecutorService toolExecutor,
+            Clock clock
+    ) {
+        return new ToolCallRuntime(stateStore, worldStateProvider, toolExecutor, clock);
+    }
+
+    /**
+     * 组装统一任务生命周期外壳及其 SessionTask 实现。
+     *
+     * @param stateStore 状态存储
+     * @param stepContextFactory 步骤上下文工厂
+     * @param modelInvocationRuntime 模型调用运行时
+     * @param toolCallRuntime 工具调用运行时
+     * @param clock 统一时钟
+     * @return Agent 生命周期外壳
+     */
+    @Bean
+    AgentHarness agentHarness(
+            AgentStateStore stateStore,
+            StepContextFactory stepContextFactory,
+            ModelInvocationRuntime modelInvocationRuntime,
+            ToolCallRuntime toolCallRuntime,
+            Clock clock
+    ) {
+        return new AgentHarness(
+                stateStore,
+                stepContextFactory,
+                modelInvocationRuntime,
+                toolCallRuntime,
+                clock,
+                List.of(new RegularSessionTask())
+        );
+    }
+
+    /**
+     * 创建有界调度器，负责任务 Lease、心跳与中断升级。
+     *
+     * @param stateStore 状态存储
+     * @param agentHarness Agent 生命周期外壳
+     * @param clock 统一时钟
+     * @param config Harness 配置
+     * @return Agent 任务调度器
+     */
+    @Bean
+    AgentTaskScheduler agentTaskScheduler(
+            AgentStateStore stateStore,
+            AgentHarness agentHarness,
+            Clock clock,
+            AgentHarnessConfig config
+    ) {
+        return new AgentTaskScheduler(stateStore, agentHarness, clock, config);
+    }
+
+    /**
+     * 创建控制面使用的 Runtime 入口，并在容器关闭时释放会话提交循环。
+     *
+     * @param stateStore 状态存储
+     * @param scheduler 任务调度器
+     * @param worldStateProvider 世界状态提供器
+     * @param config Harness 配置
+     * @param clock 统一时钟
+     * @return Agent Runtime 入口
+     */
+    @Bean(destroyMethod = "close")
+    AgentRuntime agentRuntime(
+            AgentStateStore stateStore,
+            AgentTaskScheduler scheduler,
+            WorldStateProvider worldStateProvider,
+            AgentHarnessConfig config,
+            Clock clock
+    ) {
+        return new AgentRuntime(stateStore, scheduler, worldStateProvider, config, clock);
+    }
+
+    /**
+     * 注册应用启动后的过期任务恢复入口。
+     *
+     * @param agentRuntime Agent 运行时入口
+     * @return 启动恢复组件
+     */
+    @Bean
+    RuntimeRecoveryStartup runtimeRecoveryStartup(AgentRuntime agentRuntime) {
+        return new RuntimeRecoveryStartup(agentRuntime);
+    }
+}

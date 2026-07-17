@@ -1,0 +1,219 @@
+# Codex Runtime 对齐分析与 Infinity Agent 映射
+
+## 说明
+
+本文以 OpenAI Codex 公开仓库的 Runtime 代码为设计参考。目标是复刻其可观察的工程语义，而不是逐行翻译 Rust 实现，也不声称覆盖 Codex 闭源云控制面。
+
+分析基线为公开仓库中的下列区域：
+
+```text
+codex-rs/core/src/session
+codex-rs/core/src/tasks
+codex-rs/core/src/tools
+codex-rs/core/src/state
+codex-rs/core/src/responses_retry.rs
+codex-rs/core/tests/suite/tool_harness.rs
+```
+
+## 1. Submission Loop
+
+Codex 把 User Input、Interrupt、Approval、Compact、Rollback、Shell Command 等统一表示为 Submission/Op，并由 Session Submission Loop 顺序分发。它不是让每个 HTTP 请求直接进入 Agent Loop。
+
+Infinity Agent 对应：
+
+```text
+SessionSubmissionLoop
+SubmissionReceipt
+SubmissionDisposition
+```
+
+当前阶段实现 START、STEER 和 INTERRUPT；Approval、Compact、Rollback 后续补齐。
+
+## 2. SessionTask 与 Task Harness
+
+Codex 用小型 `SessionTask` 接口抽象 Regular、Review、Compact 等任务，并为每个任务绑定：
+
+```text
+TurnContext
+CancellationToken
+Task Handle
+Task Kind
+Tracing Span
+Abort Hook
+```
+
+Infinity Agent 对应：
+
+```text
+SessionTask
+RegularSessionTask
+AgentHarness
+AgentTaskScheduler
+TaskExecutionContext
+```
+
+`AgentHarness` 是 Infinity Agent 对这些分散职责的统一命名，不表示 Codex 生产代码存在同名单类。
+
+## 3. Turn Sampling Loop
+
+Codex 的 Regular Task 在一个 Turn 中循环 Sampling：
+
+```text
+构建 Step Context
+→ 构建模型输入和工具快照
+→ 模型流式输出
+→ 启动工具 Future
+→ 收集 Tool Result
+→ 判断 needs_follow_up
+→ 下一次 Sampling
+```
+
+Infinity Agent 对应：
+
+```text
+RegularSessionTask
+StepContextFactory
+ModelInvocationRuntime
+ToolCallRuntime
+TranscriptMapper
+```
+
+## 4. Step Context Snapshot 与漂移
+
+Codex 在每个 Sampling Request 前捕获精确的环境、MCP、AGENTS.md 和工具视图，确保“模型看到的工具”和“随后实际执行的工具”属于同一请求快照；同时维护 World State 基线与增量。
+
+Infinity Agent 当前将以下内容做成 Fingerprint：
+
+```text
+Turn Context
+Workspace Revision
+World State
+Tool Catalog
+```
+
+写操作执行前重新检查 Workspace Revision；恢复未完成 Step 时检查 Tool Catalog Fingerprint，避免使用变化后的实现重放旧调用。
+
+## 5. Tool 并行 Harness
+
+Codex 使用读写锁语义：
+
+```text
+supports_parallel=true  → read lock
+supports_parallel=false → write lock
+```
+
+因此多个并行安全 Tool 可以重叠，排他 Tool 会等待所有读 Tool 完成并阻塞后续调用。Tool Future 使用有序集合收集，使结果按模型原始顺序写回。
+
+Infinity Agent 对应：
+
+```text
+ToolExecutionGate
+ToolCallRuntime
+ToolParallelism.PARALLEL_SAFE
+ToolParallelism.EXCLUSIVE
+```
+
+Tool 的 Handler Timeout 从真正获得执行许可后开始，不把 Gate 等待时间算入 Handler 超时。
+
+## 6. Tool 错误边界
+
+Codex 区分：
+
+```text
+可作为 Tool Output 返回模型的普通错误
+必须终止 Turn 的 Fatal 错误
+用户中断产生的 Aborted Tool Output
+```
+
+Infinity Agent 对应：
+
+```text
+ToolExecutionException + ToolFailureKind
+FatalToolExecutionException
+ToolExecutionStatus.ABORTED / UNKNOWN
+```
+
+Malformed Arguments 作为失败 Tool Result 返回模型，而不是在 JSON 解析层直接终止整个任务。
+
+## 7. 中断
+
+Codex 的中断路径先取消 CancellationToken，短暂等待任务自行退出，随后强制 Abort，并在历史中写入模型可见的 Turn Interrupted 标记，再发送终态事件。
+
+Infinity Agent 对应：
+
+```text
+TaskAbortReason
+CancellationTokenSource
+AgentTaskScheduler.interrupt
+AgentHarness.forceAbort
+TranscriptEntryType.INTERRUPTION_MARKER
+```
+
+跨 JVM 中断通过 MySQL Task 状态传播，Lease Owner 在 Heartbeat 中观察 `INTERRUPTING`。
+
+## 8. 持久化与恢复
+
+Codex 将 Rollout Item 追加写入持久化日志，Resume 时通过 Replay 重建历史、设置、World State 和 Compaction Window，而不是只反序列化一个可变 Session 对象。
+
+Infinity Agent 当前采用：
+
+```text
+agent_item / agent_transcript 追加记录
+agent_task / agent_step / agent_tool_execution 状态索引
+TaskRecoveryCoordinator
+```
+
+本阶段重点解决 Tool Dispatch Boundary：
+
+```text
+PLANNED → 尚未执行，可安全终止为 ABORTED
+RUNNING → 已跨过执行边界，进程丢失后只能标记 UNKNOWN
+```
+
+非幂等 UNKNOWN 不自动重试。
+
+## 9. Pending Input / Steer
+
+Codex 将运行期间的新用户输入放入 Turn-local Pending Input；当 Sampling 到达安全点后合并到历史，必要时继续同一 Turn。多 Agent Mailbox 还区分当前 Turn 与下一 Turn 的投递阶段。
+
+Infinity Agent 当前实现：
+
+```text
+agent_input_queue
+SessionSubmissionLoop 的 STEER
+RegularSessionTask 的 Step 安全点 drain
+```
+
+下一阶段将补充持久化 mailbox phase 和更完整的多 Agent 消息语义。
+
+## 10. 重试与异常
+
+Codex 只对可重试的模型流错误重试，并带退避；重试耗尽时可从 WebSocket 降级到 HTTPS。普通 Turn 错误被事件化，使用户后续仍可继续会话。
+
+Infinity Agent 当前实现：
+
+```text
+ModelErrorKind
+ModelInvocationRuntime
+指数退避参数
+错误类型到 Task/Turn 终态映射
+```
+
+传输降级属于真实模型 Adapter 阶段。
+
+## 当前差距
+
+阶段 2 尚未覆盖 Codex 的：
+
+- Responses/WebSocket 传输与流事件处理；
+- Approval 和 Request User Input Waiter；
+- Context Compaction 与 Rollout Replay 全语义；
+- Plan/Review/Compact Task；
+- MCP、Skills、Hooks；
+- Terminal Process Manager；
+- Docker/OS Sandbox；
+- Parent/Child Agent Mailbox；
+- Turn Diff Tracker；
+- 云端调度与容器恢复。
+
+这些差距已经映射到后续路线图，不会通过单个“大而全”的 Agent Loop 一次性补齐。

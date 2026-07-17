@@ -1,0 +1,55 @@
+# tool-spi
+
+## 1. 模块职责
+
+该模块定义 Agent 工具的能力说明、执行上下文、结果和异常契约。它不负责真正的并行调度、权限审批或持久化，这些由 Runtime Harness 实现。
+
+## 2. 架构位置
+
+```text
+模型 Tool Call
+      │
+      ▼
+ToolCallRuntime
+      │
+      ▼
+  AgentTool
+      │
+      ▼
+文件 / Shell / Git / MCP / 企业工具
+```
+
+## 3. 包结构
+
+```text
+dev.infinityagent.tool
+├── AgentTool
+├── definition    工具能力元数据
+├── execution     调用、上下文和结果
+└── exception     标准执行异常
+```
+
+## 4. 类说明
+
+| 类 | 职责 |
+|---|---|
+| `AgentTool` | 工具定义和执行方法的统一接口。 |
+| `ToolDefinition` | 保存名称、中文说明、参数 Schema、副作用、风险、并行语义、幂等性和超时。 |
+| `ToolSideEffect` | 描述只读、Workspace 写、网络访问、外部系统写和宿主修改。 |
+| `ToolRisk` | 提供策略层使用的基础风险等级。 |
+| `ToolParallelism` | 声明工具可与其他并行安全工具重叠，还是必须排他执行。 |
+| `ToolIdempotency` | 决定未知终态能否自动重放。 |
+| `ToolCall` | 模型产生的调用标识、工具名和原始参数文本。 |
+| `ToolContext` | 提供 Thread、Turn、Task、Step、快照指纹、Workspace 版本、attempt 和取消信号。 |
+| `ToolResult` | 表示成功、模型可见失败、致命失败、取消和上下文漂移。 |
+| `ToolFailureKind` | 决定失败是否继续模型循环、终结任务或转人工对账。 |
+| `ToolExecutionException` | 工具主动报告的标准化异常，不用于未知的进程级故障。 |
+
+## 5. 工具实现约束
+
+- 模型参数属于不可信输入，工具必须完整校验。
+- 可修复的参数错误应返回模型可见失败，不应击穿整个 Turn。
+- 工具必须持续观察 `CancellationSignal`。
+- 非幂等工具必须准确声明 `NON_IDEMPOTENT`。
+- 修改 Workspace 的工具必须声明副作用，Runtime 才能执行漂移检测。
+- 工具实现不得自行绕过 Runtime 写入数据库终态。

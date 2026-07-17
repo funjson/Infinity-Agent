@@ -1,0 +1,31 @@
+V3 SOURCE POLICY PASSED
+V3 JAVA COMMENT AUDIT PASSED
+PASS  模型—工具—模型基础闭环
+PASS  可重试模型异常
+PASS  模型可见工具错误
+PASS  非法工具参数保持模型可见
+PASS  并行安全工具重叠执行且结果有序
+PASS  排他工具形成全局屏障
+PASS  同一轮次吸收 Steer 输入
+PASS  协作式中断
+PASS  工作区漂移阻止写操作
+PASS  幂等工具崩溃恢复
+PASS  非幂等恢复要求人工对账
+PASS  工具目录漂移阻止旧步骤重放
+PASS  不可重试模型异常终结任务
+PASS  幂等工具超时保持模型可见
+PASS  拒绝重复工具调用标识
+PASS  调度准入实施有界背压
+PASS  排队任务等待容量期间持续续租
+PASS  恢复抢占立即携带有效租约
+PASS  等待工具栅栏不消耗处理超时
+PASS  致命工具批次关闭全部同批调用
+PASS  强制取消只产生一个持久化终态
+PASS  晚到工具成功不能覆盖未知结果
+PASS  跨实例提交注入活动轮次
+PASS  租约持有者观察远端中断
+PASS  中断期间重启补齐为已终止
+V3 RUNTIME 验收通过：25 个用例
+V3 MAIN SOURCE OFFLINE COMPILE PASSED
+V3 TEST SOURCE OFFLINE COMPILE PASSED
+V3 OFFLINE GATE PASSED
