@@ -55,17 +55,6 @@ public class AgentRuntimeConfiguration {
     }
 
     /**
-     * 注册固定世界状态提供器，用于隔离验证 Agent Harness。
-     *
-     * @return 世界状态提供器
-     */
-    @Bean
-    WorldStateProvider worldStateProvider() {
-        // V3 重点验证 Harness 语义；后续代码仓库阶段会替换为真实 Git/Workspace 快照。
-        return WorldStateProvider.fixed("v3-control-plane");
-    }
-
-    /**
      * 创建工具执行虚拟线程池，并由 Spring 在容器关闭时统一释放。
      *
      * @return 工具执行器

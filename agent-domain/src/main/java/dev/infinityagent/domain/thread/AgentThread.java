@@ -1,6 +1,7 @@
 package dev.infinityagent.domain.thread;
 
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
@@ -12,6 +13,7 @@ import java.util.UUID;
 public record AgentThread(
         UUID id,
         ModelRef modelRef,
+        WorkspaceRef workspaceRef,
         ThreadStatus status,
         long version,
         Instant createdAt,
@@ -63,6 +65,7 @@ public record AgentThread(
     public AgentThread {
         Objects.requireNonNull(id, "id must not be null");
         Objects.requireNonNull(modelRef, "modelRef must not be null");
+        Objects.requireNonNull(workspaceRef, "workspaceRef must not be null");
         Objects.requireNonNull(status, "status must not be null");
         Objects.requireNonNull(createdAt, "createdAt must not be null");
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");
@@ -74,7 +77,33 @@ public record AgentThread(
      * 创建新的领域对象并持久化其初始状态。
      */
     public static AgentThread create(UUID id, ModelRef modelRef, Instant now) {
-        return new AgentThread(id, modelRef, ThreadStatus.CREATED, 0, now, now);
+        return create(id, modelRef, WorkspaceRef.defaultRef(), now);
+    }
+
+    /**
+     * 创建绑定指定工作区的新 Agent Thread。
+     *
+     * @param id 会话标识
+     * @param modelRef 模型引用
+     * @param workspaceRef 工作区引用
+     * @param now 创建时间
+     * @return 新建会话
+     */
+    public static AgentThread create(
+            UUID id,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    ) {
+        return new AgentThread(
+                id,
+                modelRef,
+                workspaceRef,
+                ThreadStatus.CREATED,
+                0,
+                now,
+                now
+        );
     }
     /**
      * 校验状态迁移并返回更新后的 Thread 副本。
@@ -88,7 +117,7 @@ public record AgentThread(
         if (!allowedTargets(status).contains(target)) {
             throw new IllegalStateException("Illegal thread transition: " + status + " -> " + target);
         }
-        return new AgentThread(id, modelRef, target, version + 1, createdAt, now);
+        return new AgentThread(id, modelRef, workspaceRef, target, version + 1, createdAt, now);
     }
 
     /**

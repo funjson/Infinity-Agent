@@ -2,10 +2,12 @@ package dev.infinityagent.controlplane.application;
 
 import dev.infinityagent.controlplane.api.error.TaskNotFoundException;
 import dev.infinityagent.controlplane.api.error.ThreadNotFoundException;
+import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.api.RunTurnCommand;
@@ -26,23 +28,53 @@ import java.util.UUID;
 public class AgentFacade {
     private final AgentStateStore stateStore;
     private final AgentRuntime agentRuntime;
+    private final WorkspaceBindingService workspaceBindingService;
     private final Clock clock;
     /**
      * 创建控制面应用服务，并注入状态存储、Runtime 和统一时钟。
      */
-    public AgentFacade(AgentStateStore stateStore, AgentRuntime agentRuntime, Clock clock) {
+    public AgentFacade(
+            AgentStateStore stateStore,
+            AgentRuntime agentRuntime,
+            WorkspaceBindingService workspaceBindingService,
+            Clock clock
+    ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.agentRuntime = Objects.requireNonNull(agentRuntime, "agentRuntime must not be null");
+        this.workspaceBindingService = Objects.requireNonNull(
+                workspaceBindingService,
+                "workspaceBindingService must not be null"
+        );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
     /**
      * 创建新的持久化 Agent Thread。
      */
     public AgentThread createThread(String providerId, String modelId) {
+        return createThread(providerId, modelId, null, null);
+    }
+
+    /**
+     * 创建并持久化绑定指定代码工作区的 Agent Thread。
+     *
+     * @param providerId 模型供应商标识
+     * @param modelId 模型标识
+     * @param workspaceId 可选工作区标识
+     * @param workingDirectory 可选相对工作目录
+     * @return 新建 Agent Thread
+     */
+    public AgentThread createThread(
+            String providerId,
+            String modelId,
+            String workspaceId,
+            String workingDirectory
+    ) {
         UUID threadId = UUID.randomUUID();
+        WorkspaceRef workspaceRef = workspaceBindingService.bind(workspaceId, workingDirectory);
         return stateStore.createThread(
                 threadId,
                 new ModelRef(providerId, modelId),
+                workspaceRef,
                 clock.instant()
         );
     }

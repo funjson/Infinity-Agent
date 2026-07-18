@@ -2,6 +2,7 @@ package dev.infinityagent.runtime.store;
 
 import dev.infinityagent.domain.task.TaskStatus;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
+import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.task.AgentStep;
@@ -17,6 +18,7 @@ import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,6 +28,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -38,6 +41,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     private final Map<UUID, AgentTurn> turns = new HashMap<>();
     private final Map<UUID, AgentTask> tasks = new HashMap<>();
     private final Map<UUID, AgentStep> steps = new HashMap<>();
+    private final Map<UUID, WorldStateSnapshot> worldStateSnapshots = new HashMap<>();
     private final Map<UUID, ToolExecutionRecord> toolExecutions = new HashMap<>();
     private final List<AgentItem> items = new ArrayList<>();
     private final List<TranscriptEntry> transcript = new ArrayList<>();
@@ -49,8 +53,13 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
      * 创建新的持久化 Agent Thread。
      */
     @Override
-    public synchronized AgentThread createThread(UUID threadId, ModelRef modelRef, Instant now) {
-        AgentThread thread = AgentThread.create(threadId, modelRef, now);
+    public synchronized AgentThread createThread(
+            UUID threadId,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    ) {
+        AgentThread thread = AgentThread.create(threadId, modelRef, workspaceRef, now);
         if (threads.putIfAbsent(threadId, thread) != null) {
             throw new IllegalArgumentException("Thread already exists: " + threadId);
         }
@@ -70,8 +79,8 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     public synchronized void updateThreadStatus(UUID threadId, ThreadStatus status, Instant now) {
         AgentThread current = require(threads, threadId, "thread");
         threads.put(threadId, new AgentThread(
-                current.id(), current.modelRef(), status, current.version() + 1,
-                current.createdAt(), now
+                current.id(), current.modelRef(), current.workspaceRef(), status,
+                current.version() + 1, current.createdAt(), now
         ));
     }
     /**
@@ -333,6 +342,69 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
             }
         }
     }
+    /**
+     * 将步骤实际使用的世界状态快照保存在内存账本中。
+     *
+     * @param threadId 会话标识
+     * @param turnId 轮次标识
+     * @param taskId 任务标识
+     * @param stepId 步骤标识
+     * @param snapshot 世界状态快照
+     * @param now 持久化时间
+     */
+    @Override
+    public synchronized void saveWorldStateSnapshot(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            UUID stepId,
+            WorldStateSnapshot snapshot,
+            Instant now
+    ) {
+        AgentStep step = require(steps, stepId, "step");
+        if (!step.taskId().equals(taskId)) {
+            throw new IllegalArgumentException("步骤不属于指定任务：" + stepId);
+        }
+        AgentTask task = require(tasks, taskId, "task");
+        if (!task.threadId().equals(threadId) || !task.turnId().equals(turnId)) {
+            throw new IllegalArgumentException("世界状态快照关联关系不一致：" + stepId);
+        }
+        Objects.requireNonNull(snapshot, "snapshot 不能为空");
+        Objects.requireNonNull(now, "now 不能为空");
+        worldStateSnapshots.put(stepId, snapshot);
+    }
+
+    /**
+     * 查询步骤绑定的世界状态快照。
+     *
+     * @param stepId 步骤标识
+     * @return 已持久化快照
+     */
+    @Override
+    public synchronized Optional<WorldStateSnapshot> findWorldStateSnapshot(UUID stepId) {
+        return Optional.ofNullable(worldStateSnapshots.get(stepId));
+    }
+
+    /**
+     * 查询任务最近一个已完成步骤的世界状态快照。
+     *
+     * @param taskId 任务标识
+     * @return 最近完成快照
+     */
+    @Override
+    public synchronized Optional<WorldStateSnapshot> findLatestCompletedWorldStateSnapshot(
+            UUID taskId
+    ) {
+        return listSteps(taskId).stream()
+                .filter(step -> step.status() == StepStatus.COMPLETED)
+                .sorted(Comparator.comparingInt(AgentStep::sequence)
+                        .thenComparingInt(AgentStep::taskAttempt)
+                        .reversed())
+                .map(step -> worldStateSnapshots.get(step.id()))
+                .filter(Objects::nonNull)
+                .findFirst();
+    }
+
     /**
      * 以追加方式写入不可变事件或会话记录。
      */

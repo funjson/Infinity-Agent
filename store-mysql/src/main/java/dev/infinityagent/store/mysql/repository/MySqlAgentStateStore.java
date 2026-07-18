@@ -19,8 +19,11 @@ import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
+import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
+import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -51,6 +54,10 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     private static final RowMapper<AgentThread> THREAD_MAPPER = (rs, rowNum) -> new AgentThread(
             uuid(rs, "id"),
             new ModelRef(rs.getString("provider_id"), rs.getString("model_id")),
+            new WorkspaceRef(
+                    rs.getString("workspace_id"),
+                    rs.getString("working_directory")
+            ),
             ThreadStatus.valueOf(rs.getString("status")),
             rs.getLong("version"),
             instant(rs, "created_at"),
@@ -174,21 +181,29 @@ public final class MySqlAgentStateStore implements AgentStateStore {
      * 创建新的持久化 Agent Thread。
      */
     @Override
-    public AgentThread createThread(UUID threadId, ModelRef modelRef, Instant now) {
+    public AgentThread createThread(
+            UUID threadId,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    ) {
         jdbcTemplate.update(
                 """
                 INSERT INTO agent_thread(
-                    id, provider_id, model_id, status, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                    id, provider_id, model_id, workspace_id, working_directory,
+                    status, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 threadId.toString(),
                 modelRef.providerId(),
                 modelRef.modelId(),
+                workspaceRef.workspaceId(),
+                workspaceRef.workingDirectory(),
                 ThreadStatus.CREATED.name(),
                 timestamp(now),
                 timestamp(now)
         );
-        return AgentThread.create(threadId, modelRef, now);
+        return AgentThread.create(threadId, modelRef, workspaceRef, now);
     }
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
@@ -197,7 +212,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     public Optional<AgentThread> findThread(UUID threadId) {
         return first(jdbcTemplate.query(
                 """
-                SELECT id, provider_id, model_id, status, version, created_at, updated_at
+                SELECT id, provider_id, model_id, workspace_id, working_directory,
+                       status, version, created_at, updated_at
                 FROM agent_thread
                 WHERE id = ?
                 """,
@@ -684,6 +700,157 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 taskId.toString()
         );
     }
+    /**
+     * 将步骤实际使用的分区化世界状态快照写入独立上下文表。
+     *
+     * <p>快照头与全部分区在同一个事务中替换，避免恢复器观察到只有部分分区的中间状态。</p>
+     *
+     * @param threadId 会话标识
+     * @param turnId 轮次标识
+     * @param taskId 任务标识
+     * @param stepId 步骤标识
+     * @param snapshot 世界状态快照
+     * @param now 持久化时间
+     */
+    @Override
+    public void saveWorldStateSnapshot(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            UUID stepId,
+            WorldStateSnapshot snapshot,
+            Instant now
+    ) {
+        Objects.requireNonNull(snapshot, "snapshot 不能为空");
+        requiredTransactionResult(transactionTemplate.execute(status -> {
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO agent_context_snapshot(
+                        step_id, thread_id, turn_id, task_id, workspace_revision,
+                        snapshot_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE
+                        workspace_revision = VALUES(workspace_revision),
+                        snapshot_hash = VALUES(snapshot_hash),
+                        created_at = VALUES(created_at)
+                    """,
+                    stepId.toString(),
+                    threadId.toString(),
+                    turnId.toString(),
+                    taskId.toString(),
+                    snapshot.workspaceRevision(),
+                    snapshot.hash(),
+                    timestamp(now)
+            );
+            jdbcTemplate.update(
+                    "DELETE FROM agent_context_section WHERE step_id = ?",
+                    stepId.toString()
+            );
+            for (int index = 0; index < snapshot.sections().size(); index++) {
+                WorldStateSectionSnapshot section = snapshot.sections().get(index);
+                jdbcTemplate.update(
+                        """
+                        INSERT INTO agent_context_section(
+                            step_id, section_order, section_id, comparison_state,
+                            model_context, section_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        stepId.toString(),
+                        index,
+                        section.sectionId(),
+                        section.comparisonState(),
+                        section.modelContext(),
+                        section.hash()
+                );
+            }
+            return Boolean.TRUE;
+        }), "保存世界状态快照");
+    }
+
+    /**
+     * 查询指定步骤实际使用的世界状态快照。
+     *
+     * @param stepId 步骤标识
+     * @return 完整分区化快照
+     */
+    @Override
+    public Optional<WorldStateSnapshot> findWorldStateSnapshot(UUID stepId) {
+        List<WorldStateSnapshotHeader> headers = jdbcTemplate.query(
+                """
+                SELECT workspace_revision, snapshot_hash
+                FROM agent_context_snapshot
+                WHERE step_id = ?
+                """,
+                (resultSet, rowNumber) -> new WorldStateSnapshotHeader(
+                        resultSet.getString("workspace_revision"),
+                        resultSet.getString("snapshot_hash")
+                ),
+                stepId.toString()
+        );
+        if (headers.isEmpty()) {
+            return Optional.empty();
+        }
+        WorldStateSnapshotHeader header = headers.getFirst();
+        List<WorldStateSectionSnapshot> sections = jdbcTemplate.query(
+                """
+                SELECT section_id, comparison_state, model_context, section_hash
+                FROM agent_context_section
+                WHERE step_id = ?
+                ORDER BY section_order
+                """,
+                (resultSet, rowNumber) -> new WorldStateSectionSnapshot(
+                        resultSet.getString("section_id"),
+                        resultSet.getString("comparison_state"),
+                        resultSet.getString("model_context"),
+                        resultSet.getString("section_hash")
+                ),
+                stepId.toString()
+        );
+        return Optional.of(new WorldStateSnapshot(
+                header.workspaceRevision(),
+                sections,
+                header.snapshotHash()
+        ));
+    }
+
+    /**
+     * 查询任务最近一个已完成步骤的世界状态快照。
+     *
+     * @param taskId 任务标识
+     * @return 最近完成快照
+     */
+    @Override
+    public Optional<WorldStateSnapshot> findLatestCompletedWorldStateSnapshot(UUID taskId) {
+        List<String> stepIds = jdbcTemplate.query(
+                """
+                SELECT context_snapshot.step_id
+                FROM agent_context_snapshot context_snapshot
+                JOIN agent_step step_record ON step_record.id = context_snapshot.step_id
+                WHERE context_snapshot.task_id = ? AND step_record.status = 'COMPLETED'
+                ORDER BY step_record.sequence_no DESC, step_record.task_attempt DESC
+                LIMIT 1
+                """,
+                (resultSet, rowNumber) -> resultSet.getString("step_id"),
+                taskId.toString()
+        );
+        if (stepIds.isEmpty()) {
+            return Optional.empty();
+        }
+        return findWorldStateSnapshot(UUID.fromString(stepIds.getFirst()));
+    }
+
+    /**
+     * 保存上下文快照头部的工作区版本和整体指纹。
+     *
+     * @param workspaceRevision 工作区版本
+     * @param snapshotHash 快照指纹
+     */
+    private record WorldStateSnapshotHeader(
+            String workspaceRevision,
+            String snapshotHash
+    ) {
+    }
+
     /**
      * 以追加方式写入不可变事件或会话记录。
      */

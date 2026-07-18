@@ -1,6 +1,7 @@
 package dev.infinityagent.runtime.store;
 
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
+import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.task.AgentStep;
@@ -16,6 +17,7 @@ import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 
 import java.time.Instant;
 import java.util.List;
@@ -29,9 +31,32 @@ import java.util.UUID;
 public interface AgentStateStore {
 
     /**
-     * 创建并持久化新的 Agent Thread。
+     * 创建并持久化绑定指定工作区的 Agent Thread。
+     *
+     * @param threadId 会话标识
+     * @param modelRef 模型引用
+     * @param workspaceRef 工作区引用
+     * @param now 创建时间
+     * @return 新建会话
      */
-    AgentThread createThread(UUID threadId, ModelRef modelRef, Instant now);
+    AgentThread createThread(
+            UUID threadId,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    );
+
+    /**
+     * 创建使用默认工作区的 Agent Thread，供兼容测试和单工作区部署使用。
+     *
+     * @param threadId 会话标识
+     * @param modelRef 模型引用
+     * @param now 创建时间
+     * @return 新建会话
+     */
+    default AgentThread createThread(UUID threadId, ModelRef modelRef, Instant now) {
+        return createThread(threadId, modelRef, WorkspaceRef.defaultRef(), now);
+    }
 
     /**
      * 按标识查询 Agent Thread。
@@ -148,6 +173,41 @@ public interface AgentStateStore {
      * 把任务中尚未完成的步骤标记为中断。
      */
     void markIncompleteStepsAborted(UUID taskId, Instant now);
+
+    /**
+     * 将一次模型采样实际使用的世界状态快照绑定到持久化步骤。
+     *
+     * @param threadId 会话标识
+     * @param turnId 轮次标识
+     * @param taskId 任务标识
+     * @param stepId 步骤标识
+     * @param snapshot 世界状态快照
+     * @param now 持久化时间
+     */
+    void saveWorldStateSnapshot(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            UUID stepId,
+            WorldStateSnapshot snapshot,
+            Instant now
+    );
+
+    /**
+     * 查询指定步骤实际使用的世界状态快照。
+     *
+     * @param stepId 步骤标识
+     * @return 已持久化快照；不存在时为空
+     */
+    Optional<WorldStateSnapshot> findWorldStateSnapshot(UUID stepId);
+
+    /**
+     * 查询任务最近一个已完成步骤的世界状态快照。
+     *
+     * @param taskId 任务标识
+     * @return 最近已完成快照；尚无完成步骤时为空
+     */
+    Optional<WorldStateSnapshot> findLatestCompletedWorldStateSnapshot(UUID taskId);
 
     /**
      * 按追加顺序写入 Provider 无关的模型会话条目。

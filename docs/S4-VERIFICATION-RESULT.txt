@@ -1,0 +1,32 @@
+Infinity Agent 阶段四验证结果
+================================
+
+执行日期：2026-07-18
+版本：0.5.0-SNAPSHOT
+阶段：Context Harness 与代码仓库只读能力
+
+已执行并通过：
+- V3 SOURCE POLICY PASSED
+- V3 JAVA COMMENT AUDIT PASSED
+- S4 RUNTIME 验收通过：27 个用例
+- S4 CONTEXT HARNESS 验收通过：5 个用例
+- S4 WORKSPACE 验收通过：24 个用例
+- S4 REPOSITORY TOOL 验收通过：6 个工具契约
+- S4 MYSQL CONTEXT CONTRACT PASSED
+- S3 MODEL OPENAI OFFLINE COMPILE PASSED
+- S4 MAIN SOURCE OFFLINE COMPILE PASSED
+- S4 TEST SOURCE OFFLINE COMPILE PASSED
+
+说明：
+上述门禁在当前容器内逐项执行并通过。聚合脚本 scripts/verify-s4.sh 按同一顺序调用这些门禁；
+由于当前执行容器对单次长命令存在执行窗口限制，本轮采用逐项执行记录，不把聚合脚本被外部中断
+表述为业务测试失败。
+
+未执行：
+- Maven 真实依赖构建：Maven Wrapper 无法解析 dlcdn.apache.org。
+- Docker/MySQL/Testcontainers：当前容器未安装 Docker。
+
+接收方真实环境应执行：
+./scripts/verify-s4.sh
+./mvnw clean verify
+RUN_MYSQL_TESTS=true ./mvnw -pl store-mysql -am verify

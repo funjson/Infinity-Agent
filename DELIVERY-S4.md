@@ -62,6 +62,7 @@ Repository Tool Contract：6 项
 MySQL Context Migration Contract：1 项
 ```
 
-## 7. 直接 GitHub 交付
 
-阶段四变更通过 GitHub Git Data API 直接提交到 `dev-s4`，未使用 Workflow。完整可重建补丁位于 `delivery/phase4/`。
+## 7. 交付边界说明
+
+阶段四以只读 Context Harness 为边界。所有仓库正文、Git 输出和项目指令均作为不可信输入进入模型上下文；它们不能修改系统权限、绕过工作区边界，也不能触发宿主机命令执行。写文件、构建和测试执行将在阶段五进入 Policy、Approval 和 Docker Execution Harness。

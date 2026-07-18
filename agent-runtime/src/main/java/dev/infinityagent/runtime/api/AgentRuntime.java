@@ -20,6 +20,7 @@ import dev.infinityagent.domain.task.TaskStatus;
 import dev.infinityagent.domain.thread.ThreadStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -199,12 +200,16 @@ public final class AgentRuntime implements AutoCloseable {
         stateStore.createTurn(command.turnId(), thread.id(), command.userMessage(), now);
         stateStore.updateTurnStatus(command.turnId(), TurnStatus.QUEUED, now);
 
-        String configurationFingerprint = configurationFingerprint(thread.modelRef());
+        String configurationFingerprint = configurationFingerprint(
+                thread.modelRef(),
+                thread.workspaceRef()
+        );
         TurnContextSnapshot provisional = new TurnContextSnapshot(
                 thread.id(),
                 command.turnId(),
                 command.taskId(),
                 thread.modelRef(),
+                thread.workspaceRef(),
                 config.maxSteps(),
                 config.maxOutputTokens(),
                 config.parallelToolCalls(),
@@ -298,13 +303,16 @@ public final class AgentRuntime implements AutoCloseable {
      * <p>恢复任务时可以用该指纹识别配置漂移，防止在不同预算或模型下无提示续跑。</p>
      *
      * @param modelRef 模型引用
+     * @param workspaceRef 工作区引用
      * @return SHA-256 配置指纹
      */
-    private String configurationFingerprint(ModelRef modelRef) {
+    private String configurationFingerprint(ModelRef modelRef, WorkspaceRef workspaceRef) {
         return Hashing.sha256(String.join(
                 "\n",
                 modelRef.providerId(),
                 modelRef.modelId(),
+                workspaceRef.workspaceId(),
+                workspaceRef.workingDirectory(),
                 Integer.toString(config.maxSteps()),
                 Integer.toString(config.maxOutputTokens()),
                 Boolean.toString(config.parallelToolCalls())

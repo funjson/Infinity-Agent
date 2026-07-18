@@ -9,7 +9,7 @@ STUB_SRC="${BUILD_DIR}/stubs-src"
 STUB_CLASSES="${BUILD_DIR}/stubs"
 MODEL_CLASSES="${BUILD_DIR}/model-openai"
 
-if [[ ! -d "${CORE_BUILD}/model" ]]; then
+if [[ ! -f "${CORE_BUILD}/.complete" ]]; then
   "${ROOT}/scripts/runtime-acceptance.sh" >/dev/null
 fi
 
@@ -477,4 +477,5 @@ find "${ROOT}/model-openai/src/main/java" -name '*.java' -print | sort > "${BUIL
 javac --release 21 -encoding UTF-8 -Xlint:all -Werror \
   -cp "${CLASSPATH}" -d "${MODEL_CLASSES}" @"${BUILD_DIR}/model-sources.txt"
 
+touch "${BUILD_DIR}/.complete"
 echo "S3 MODEL OPENAI OFFLINE COMPILE PASSED"

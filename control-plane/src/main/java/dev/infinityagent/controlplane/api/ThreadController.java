@@ -38,7 +38,12 @@ public class ThreadController {
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public ThreadResponse createThread(@Valid @RequestBody CreateThreadRequest request) {
-        return ThreadResponse.from(facade.createThread(request.providerId(), request.modelId()));
+        return ThreadResponse.from(facade.createThread(
+                request.providerId(),
+                request.modelId(),
+                request.workspaceId(),
+                request.workingDirectory()
+        ));
     }
     /**
      * 查询 Agent Thread，不存在时抛出业务异常。
@@ -82,7 +87,9 @@ public class ThreadController {
      */
     public record CreateThreadRequest(
             @NotBlank String providerId,
-            @NotBlank String modelId
+            @NotBlank String modelId,
+            String workspaceId,
+            String workingDirectory
     ) {
     }
     /**
@@ -120,6 +127,8 @@ public class ThreadController {
             UUID id,
             String providerId,
             String modelId,
+            String workspaceId,
+            String workingDirectory,
             String status,
             long version
     ) {
@@ -131,6 +140,8 @@ public class ThreadController {
                     thread.id(),
                     thread.modelRef().providerId(),
                     thread.modelRef().modelId(),
+                    thread.workspaceRef().workspaceId(),
+                    thread.workspaceRef().workingDirectory(),
                     thread.status().name(),
                     thread.version()
             );

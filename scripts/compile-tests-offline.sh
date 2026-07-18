@@ -13,7 +13,7 @@ BUILD_DIR="${ROOT}/.build/v3-test-compile"
 STUB_SRC="${BUILD_DIR}/stubs-src"
 STUB_CLASSES="${BUILD_DIR}/stubs"
 
-if [[ ! -d "${CORE_BUILD}/runtime" || ! -d "${MAIN_BUILD}/control" ]]; then
+if [[ ! -f "${CORE_BUILD}/.complete" || ! -f "${MAIN_BUILD}/.complete" ]]; then
   "${ROOT}/scripts/compile-main-offline.sh"
 fi
 
@@ -300,10 +300,11 @@ find "${ROOT}" -type f \
   | grep -v '/\.build/' \
   | sort > "${BUILD_DIR}/test-sources.txt"
 
-TEST_CP="${MODEL_OPENAI_BUILD}/stubs:${STUB_CLASSES}:${BUILD_DIR}/jdbc:${CORE_CP}:${MAIN_BUILD}/store:${MAIN_BUILD}/control:${MAIN_STUBS}"
+TEST_CP="${MODEL_OPENAI_BUILD}/stubs:${STUB_CLASSES}:${BUILD_DIR}/jdbc:${CORE_CP}:${MAIN_BUILD}/workspace:${MAIN_BUILD}/repository-tools:${MAIN_BUILD}/store:${MAIN_BUILD}/control:${MAIN_STUBS}"
 javac -encoding UTF-8 -Xlint:all -Werror \
   -cp "${TEST_CP}" \
   -d "${BUILD_DIR}/tests" \
   @"${BUILD_DIR}/test-sources.txt"
 
-echo "S3 TEST SOURCE OFFLINE COMPILE PASSED"
+touch "${BUILD_DIR}/.complete"
+echo "S4 TEST SOURCE OFFLINE COMPILE PASSED"

@@ -34,6 +34,8 @@ dev.infinityagent.controlplane
 ├── application   应用服务边界
 ├── bootstrap     启动恢复
 ├── config        Spring Bean 和配置属性
+├── context       仓库世界状态适配
+├── workspace     Thread 工作区绑定
 └── tool          阶段验收工具
 ```
 
@@ -53,6 +55,12 @@ dev.infinityagent.controlplane
 | `TaskNotFoundException` | Task 不存在的应用异常。 |
 | `RuntimeRecoveryStartup` | 应用启动后触发失效 Lease 恢复扫描。 |
 | `EchoTool` | 使用 Jackson 3 `JsonMapper` 验证工具参数解析和模型可见错误。 |
+| `InfinityWorkspaceProperties` | 绑定逻辑工作区、真实根目录、项目指令后备文件名和全部读取预算。 |
+| `WorkspaceConfiguration` | 组装工作区注册表、路径策略、指令加载器、文件服务、Git 服务和世界状态提供器。 |
+| `RepositoryToolConfiguration` | 注册六个代码仓库只读 Agent Tool。 |
+| `WorkspaceBindingService` | 校验创建 Thread 时选择的工作区和相对工作目录。 |
+| `StoreBackedThreadWorkspaceResolver` | 从持久化 Thread 读取 `WorkspaceRef` 并解析为可信工作区。 |
+| `RepositoryWorldStateProvider` | 把仓库上下文分区转换为 Runtime 世界状态快照。 |
 
 ## 5. Spring Boot 4 与 Jackson 3
 
@@ -86,3 +94,19 @@ docker compose up -d mysql
 |---|---|
 | `InfinityModelProperties` | 绑定供应商启用状态、协议、基础地址、凭证和请求超时。 |
 | `ModelGatewayConfiguration` | 组装 Fake、Responses 与 Chat Completions 网关，并创建统一路由。 |
+
+
+## 8. 阶段四工作区配置
+
+```yaml
+infinity:
+  agent:
+    workspace:
+      default-id: default
+      definitions:
+        default:
+          root: ${INFINITY_WORKSPACE_ROOT:.}
+          default-working-directory: ${INFINITY_WORKSPACE_CWD:.}
+```
+
+HTTP 创建 Thread 时可以提供 `workspaceId` 和 `workingDirectory`。控制面只保存逻辑 `WorkspaceRef`，真实绝对路径只存在于 `WorkspaceRegistry`，不会进入领域对象、Transcript 或模型上下文。

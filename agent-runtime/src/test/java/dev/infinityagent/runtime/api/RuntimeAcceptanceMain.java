@@ -13,6 +13,7 @@ import dev.infinityagent.runtime.step.ToolCatalogProvider;
 import dev.infinityagent.runtime.step.TurnContextSnapshot;
 import dev.infinityagent.runtime.step.WorldStateProvider;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
+import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
 import dev.infinityagent.runtime.store.InMemoryAgentStateStore;
 import dev.infinityagent.runtime.submission.SubmissionDisposition;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
@@ -40,6 +41,7 @@ import dev.infinityagent.model.output.ModelStopReason;
 import dev.infinityagent.model.output.ModelTextOutput;
 import dev.infinityagent.model.output.ModelToolCallOutput;
 import dev.infinityagent.model.output.ModelUsage;
+import dev.infinityagent.model.message.DeveloperModelMessage;
 import dev.infinityagent.model.message.ToolResultMessage;
 import dev.infinityagent.model.message.UserModelMessage;
 import dev.infinityagent.model.fake.gateway.ScriptedModelGateway;
@@ -115,8 +117,10 @@ public final class RuntimeAcceptanceMain {
         run("跨实例提交注入活动轮次", RuntimeAcceptanceMain::crossInstanceSteering);
         run("租约持有者观察远端中断", RuntimeAcceptanceMain::remoteInterruption);
         run("中断期间重启补齐为已终止", RuntimeAcceptanceMain::restartDuringInterruption);
+        run("步骤精确持久化世界状态分区", RuntimeAcceptanceMain::worldStateSnapshotPersistence);
+        run("后续步骤只注入变化世界状态分区", RuntimeAcceptanceMain::worldStateDiffOnlyChangedSections);
 
-        System.out.println("V3 RUNTIME 验收通过：" + passed + " 个用例");
+        System.out.println("S4 RUNTIME 验收通过：" + passed + " 个用例");
     }
 
     private static void basicToolLoop() {
@@ -1075,6 +1079,101 @@ public final class RuntimeAcceptanceMain {
                     fixture.store.listItems(threadId).getLast().type(),
                     "restart interruption terminal event"
             );
+        }
+    }
+
+    private static void worldStateSnapshotPersistence() {
+        WorldStateSnapshot expected = WorldStateSnapshot.create(
+                "repository-rev-1",
+                List.of(
+                        WorldStateSectionSnapshot.create(
+                                "security-boundary",
+                                "security-v1",
+                                "安全边界"
+                        ),
+                        WorldStateSectionSnapshot.create(
+                                "git-status",
+                                "clean",
+                                "branch=main"
+                        )
+                )
+        );
+        ScriptedModelGateway model = new ScriptedModelGateway().enqueueStep(finalStep("done"));
+        try (Fixture fixture = new Fixture(model, List.of(), ignored -> expected, null)) {
+            RunTurnResult result = fixture.runtime.runTurn(
+                    new RunTurnCommand(fixture.createThread(), "capture world state")
+            );
+            AgentStep step = fixture.store.listSteps(result.taskId()).getFirst();
+            WorldStateSnapshot persisted = fixture.store
+                    .findWorldStateSnapshot(step.id())
+                    .orElseThrow();
+
+            checkEquals(expected.hash(), persisted.hash(), "世界状态整体指纹");
+            checkEquals(expected.workspaceRevision(), persisted.workspaceRevision(), "工作区版本");
+            checkEquals(expected.sections(), persisted.sections(), "世界状态分区");
+        }
+    }
+
+    private static void worldStateDiffOnlyChangedSections() {
+        WorldStateSnapshot first = WorldStateSnapshot.create(
+                "repository-rev-1",
+                List.of(
+                        WorldStateSectionSnapshot.create(
+                                "security-boundary",
+                                "security-v1",
+                                "安全边界保持不变"
+                        ),
+                        WorldStateSectionSnapshot.create(
+                                "git-status",
+                                "clean",
+                                "changes=0"
+                        )
+                )
+        );
+        WorldStateSnapshot second = WorldStateSnapshot.create(
+                "repository-rev-2",
+                List.of(
+                        WorldStateSectionSnapshot.create(
+                                "security-boundary",
+                                "security-v1",
+                                "安全边界保持不变"
+                        ),
+                        WorldStateSectionSnapshot.create(
+                                "git-status",
+                                "modified",
+                                "changes=1"
+                        )
+                )
+        );
+        AtomicReference<WorldStateSnapshot> current = new AtomicReference<>(first);
+        ScriptedModelGateway model = new ScriptedModelGateway()
+                .enqueue(request -> {
+                    current.set(second);
+                    return toolStep("read-1", "echo", "{\"text\":\"continue\"}");
+                })
+                .enqueue(request -> {
+                    List<DeveloperModelMessage> developerMessages = request.messages().stream()
+                            .filter(DeveloperModelMessage.class::isInstance)
+                            .map(DeveloperModelMessage.class::cast)
+                            .toList();
+                    check(developerMessages.size() >= 2, "缺少世界状态差异消息");
+                    String latest = developerMessages.getLast().content();
+                    check(latest.contains("git-status"), "变化分区未注入");
+                    check(latest.contains("changes=1"), "变化内容未注入");
+                    check(!latest.contains("安全边界保持不变"), "稳定分区不应重复注入");
+                    return finalStep("diff applied");
+                });
+        try (Fixture fixture = new Fixture(
+                model,
+                List.of(new EchoTool()),
+                ignored -> current.get(),
+                null
+        )) {
+            RunTurnResult result = fixture.runtime.runTurn(
+                    new RunTurnCommand(fixture.createThread(), "observe context diff")
+            );
+            checkEquals("diff applied", result.finalText(), "差异上下文结果");
+            checkEquals(2, fixture.store.listSteps(result.taskId()).size(), "步骤数量");
         }
     }
 

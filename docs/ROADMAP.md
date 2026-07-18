@@ -23,7 +23,7 @@
 - Flyway V1 可创建基础表；
 - Runtime 不依赖 Spring 或厂商 SDK。
 
-## 阶段 2：Agent Runtime 与 Harness（当前交付）
+## 阶段 2：Agent Runtime 与 Harness（已完成）
 
 ### Codex 对齐目标
 
@@ -91,7 +91,7 @@ Provider Metadata
 - 可重试模型错误按退避策略执行；
 - 不支持 `/responses` 的服务不会被错误路由。
 
-## 阶段 4：Context Harness 与只读代码仓库
+## 阶段 4：Context Harness 与只读代码仓库（当前交付）
 
 ### Codex 对齐目标
 

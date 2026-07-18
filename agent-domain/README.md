@@ -33,7 +33,8 @@ dev.infinityagent.domain
 ├── thread         会话聚合
 ├── tool           工具执行账本
 ├── transcript     模型历史和生命周期事件
-└── turn           用户轮次聚合
+├── turn           用户轮次聚合
+└── workspace      Thread 工作区逻辑绑定
 ```
 
 ## 4. 核心聚合关系
@@ -48,7 +49,7 @@ AgentThread
                 └── AgentItem
 ```
 
-`TranscriptEntry` 是模型可见历史，`AgentItem` 是客户端和审计可见的生命周期事件，两者不能混为一套数据。
+`TranscriptEntry` 是模型可见历史，`AgentItem` 是客户端和审计可见的生命周期事件，两者不能混为一套数据。`WorkspaceRef` 只保存逻辑标识和相对目录，不允许领域层持有宿主机绝对路径。
 
 ## 5. 类说明
 
@@ -65,11 +66,17 @@ AgentThread
 |---|---|
 | `ModelRef` | 保存任务绑定的 Provider 标识、模型标识和外部协议。 |
 
+### workspace
+
+| 类 | 职责 |
+|---|---|
+| `WorkspaceRef` | 保存 Thread 绑定的逻辑工作区标识和不含父目录跳转的相对工作目录。 |
+
 ### thread 与 turn
 
 | 类 | 职责 |
 |---|---|
-| `AgentThread` | 可持续接收多个 Turn 的会话聚合，保存 Provider、模型和会话级状态。 |
+| `AgentThread` | 可持续接收多个 Turn 的会话聚合，保存 Provider、模型、工作区绑定和会话级状态。 |
 | `ThreadStatus` | 定义会话的创建、空闲、运行、恢复、失败和归档状态。 |
 | `AgentTurn` | 一次用户输入到 Agent 终止响应之间的持久化轮次。 |
 | `TurnStatus` | 定义轮次的创建、运行、恢复、等待、完成、失败、中断等状态。 |

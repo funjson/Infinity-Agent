@@ -13,6 +13,9 @@ import dev.infinityagent.domain.tool.ToolExecutionRecord;
 import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
+import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -64,7 +67,8 @@ class MySqlAgentStateStoreIT {
             UUID taskId = UUID.randomUUID();
             UUID stepId = UUID.randomUUID();
 
-            store.createThread(threadId, model, now);
+            WorkspaceRef workspaceRef = new WorkspaceRef("fixture", "module/src");
+            store.createThread(threadId, model, workspaceRef, now);
             store.createTurn(turnId, threadId, "inspect runtime", now);
             AgentTask task = AgentTask.regular(
                     taskId,
@@ -123,6 +127,33 @@ class MySqlAgentStateStoreIT {
                     now
             );
             store.insertStep(step);
+            WorldStateSnapshot contextSnapshot = WorldStateSnapshot.create(
+                    "revision-1",
+                    java.util.List.of(
+                            WorldStateSectionSnapshot.create(
+                                    "project-instructions",
+                                    "rules-v1",
+                                    "项目规则"
+                            ),
+                            WorldStateSectionSnapshot.create(
+                                    "git-status",
+                                    "clean",
+                                    "branch=main"
+                            )
+                    )
+            );
+            store.saveWorldStateSnapshot(
+                    threadId,
+                    turnId,
+                    taskId,
+                    stepId,
+                    contextSnapshot,
+                    now
+            );
+            assertEquals(
+                    contextSnapshot,
+                    store.findWorldStateSnapshot(stepId).orElseThrow()
+            );
             store.appendTranscript(
                     UUID.randomUUID(),
                     threadId,
@@ -246,9 +277,15 @@ class MySqlAgentStateStoreIT {
                     now.plusSeconds(5)
             ));
 
+            store.saveStep(step.withStatus(StepStatus.COMPLETED, now.plusSeconds(4)));
+            assertEquals(
+                    contextSnapshot,
+                    store.findLatestCompletedWorldStateSnapshot(taskId).orElseThrow()
+            );
             store.updateThreadStatus(threadId, ThreadStatus.IDLE, now.plusSeconds(4));
             store.updateTurnStatus(turnId, TurnStatus.COMPLETED, now.plusSeconds(4));
 
+            assertEquals(workspaceRef, store.findThread(threadId).orElseThrow().workspaceRef());
             assertEquals(ThreadStatus.IDLE, store.findThread(threadId).orElseThrow().status());
             assertEquals(TurnStatus.COMPLETED, store.findTurn(turnId).orElseThrow().status());
             assertEquals(TaskStatus.COMPLETED, store.findTask(taskId).orElseThrow().status());

@@ -19,13 +19,13 @@ public record StepContextSnapshot(
      * 校验步骤标识、任务尝试次数、轮次快照、世界状态、工具目录和综合指纹。
      */
     public StepContextSnapshot {
-        Objects.requireNonNull(stepId, "stepId must not be null");
-        Objects.requireNonNull(turn, "turn must not be null");
-        Objects.requireNonNull(worldState, "worldState must not be null");
-        Objects.requireNonNull(toolCatalog, "toolCatalog must not be null");
-        Objects.requireNonNull(fingerprint, "fingerprint must not be null");
+        Objects.requireNonNull(stepId, "stepId 不能为空");
+        Objects.requireNonNull(turn, "turn 不能为空");
+        Objects.requireNonNull(worldState, "worldState 不能为空");
+        Objects.requireNonNull(toolCatalog, "toolCatalog 不能为空");
+        Objects.requireNonNull(fingerprint, "fingerprint 不能为空");
         if (stepNumber < 1 || taskAttempt < 1) {
-            throw new IllegalArgumentException("stepNumber and taskAttempt must be positive");
+            throw new IllegalArgumentException("stepNumber 和 taskAttempt 必须为正数");
         }
     }
 }

@@ -6,6 +6,7 @@ import dev.infinityagent.controlplane.api.ThreadController;
 import dev.infinityagent.controlplane.application.AgentFacade;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
@@ -27,11 +28,13 @@ class ThreadControllerTest {
     void createsAThread() throws Exception {
         AgentFacade facade = mock(AgentFacade.class);
         UUID threadId = UUID.randomUUID();
-        when(facade.createThread(anyString(), anyString())).thenReturn(AgentThread.create(
-                threadId,
-                new ModelRef("fake", "deterministic-v1"),
-                Instant.parse("2026-01-01T00:00:00Z")
-        ));
+        when(facade.createThread(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(AgentThread.create(
+                        threadId,
+                        new ModelRef("fake", "deterministic-v1"),
+                        new WorkspaceRef("fixture", "module/src"),
+                        Instant.parse("2026-01-01T00:00:00Z")
+                ));
 
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new ThreadController(facade))
                 .setControllerAdvice(new ApiExceptionHandler())
@@ -39,9 +42,11 @@ class ThreadControllerTest {
 
         mockMvc.perform(post("/api/v1/threads")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"providerId\":\"fake\",\"modelId\":\"deterministic-v1\"}"))
+                        .content("{\"providerId\":\"fake\",\"modelId\":\"deterministic-v1\",\"workspaceId\":\"fixture\",\"workingDirectory\":\"module/src\"}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").value(threadId.toString()))
+                .andExpect(jsonPath("$.workspaceId").value("fixture"))
+                .andExpect(jsonPath("$.workingDirectory").value("module/src"))
                 .andExpect(jsonPath("$.status").value("CREATED"));
     }
 

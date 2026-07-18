@@ -124,3 +124,6 @@ java \
   -Dsun.stderr.encoding=UTF-8 \
   -cp "${TEST_CP}:${BUILD_DIR}/test" \
   dev.infinityagent.runtime.api.RuntimeAcceptanceMain
+
+# 只有全部编译和验收完成后才写入标记，消费者可识别中断留下的半成品目录。
+touch "${BUILD_DIR}/.complete"

@@ -21,7 +21,7 @@ public final class ToolCatalogSnapshot {
      * 复制工具映射、校验名称唯一性，并生成模型定义与执行器共同使用的稳定目录哈希。
      */
     public ToolCatalogSnapshot(Map<String, AgentTool> tools) {
-        Objects.requireNonNull(tools, "tools must not be null");
+        Objects.requireNonNull(tools, "tools 不能为空");
         this.tools = Map.copyOf(new LinkedHashMap<>(tools));
         this.modelDefinitions = this.tools.values().stream()
                 .map(tool -> new ModelToolDefinition(

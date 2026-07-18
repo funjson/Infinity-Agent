@@ -7,6 +7,8 @@ import dev.infinityagent.runtime.exception.MaximumStepsExceededException;
 import dev.infinityagent.runtime.model.TranscriptMapper;
 import dev.infinityagent.runtime.step.StepContextSnapshot;
 import dev.infinityagent.runtime.step.TurnContextSnapshot;
+import dev.infinityagent.runtime.step.WorldStateDiff;
+import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.support.Hashing;
 import dev.infinityagent.runtime.tool.ToolBatchResult;
@@ -65,21 +67,26 @@ public final class RegularSessionTask implements SessionTask {
             TaskExecutionContext context,
             CancellationSignal cancellationSignal
     ) {
-        Objects.requireNonNull(context, "context must not be null");
-        Objects.requireNonNull(cancellationSignal, "cancellationSignal must not be null");
+        Objects.requireNonNull(context, "context 不能为空");
+        Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
 
         AgentStateStore store = context.stateStore();
         AgentTask task = store.findTask(context.taskId())
-                .orElseThrow(() -> new IllegalArgumentException("Unknown task: " + context.taskId()));
+                .orElseThrow(() -> new IllegalArgumentException("未知任务：" + context.taskId()));
         UUID turnId = task.turnId();
         AgentTurn turn = store.findTurn(turnId)
-                .orElseThrow(() -> new IllegalStateException("Missing turn: " + turnId));
-        TurnContextSnapshot turnContext = TurnContextSnapshot.from(task, turn);
+                .orElseThrow(() -> new IllegalStateException("缺少 Turn：" + turnId));
+        UUID threadId = task.threadId();
+        dev.infinityagent.domain.thread.AgentThread thread = store.findThread(threadId)
+                .orElseThrow(() -> new IllegalStateException("缺少 Thread：" + threadId));
+        TurnContextSnapshot turnContext = TurnContextSnapshot.from(task, turn, thread);
 
         // 恢复时必须优先处理已经被模型声明、但尚未形成完整 Tool Result 的旧步骤。
         // 若直接发起新一轮采样，模型可能重复调用非幂等工具并扩大外部副作用。
         task = resumeIncompleteToolBatch(context, turnContext, task, cancellationSignal);
-        String previousWorldStateHash = lastWorldStateHash(store.listSteps(task.id()));
+        WorldStateSnapshot previousWorldState = store
+                .findLatestCompletedWorldStateSnapshot(task.id())
+                .orElse(null);
         String finalText = "";
 
         int firstStep = task.lastCompletedStep() + 1;
@@ -110,6 +117,16 @@ public final class RegularSessionTask implements SessionTask {
                     context.clock().instant()
             );
             store.insertStep(persistedStep);
+            // 在模型请求发出前先保存精确世界状态。进程即使在远程采样期间崩溃，
+            // 恢复器仍能知道这个步骤实际向模型暴露了哪些环境与项目指令。
+            store.saveWorldStateSnapshot(
+                    task.threadId(),
+                    task.turnId(),
+                    task.id(),
+                    step.stepId(),
+                    step.worldState(),
+                    context.clock().instant()
+            );
             store.appendItem(
                     UUID.randomUUID(),
                     task.threadId(),
@@ -129,16 +146,17 @@ public final class RegularSessionTask implements SessionTask {
             );
 
             try {
-                if (!step.worldState().hash().equals(previousWorldStateHash)) {
+                WorldStateDiff worldStateDiff = step.worldState().diffFrom(previousWorldState);
+                if (!worldStateDiff.isEmpty()) {
                     recordWorldStateChange(
                             store,
                             turnContext,
                             step,
-                            previousWorldStateHash,
+                            worldStateDiff,
                             context.clock().instant()
                     );
-                    previousWorldStateHash = step.worldState().hash();
                 }
+                previousWorldState = step.worldState();
 
                 // 每次模型请求都从持久化 Transcript 重建，而不是依赖进程内消息列表。
                 // 这样进程重启后可以得到与崩溃前一致的模型输入语义。
@@ -209,7 +227,7 @@ public final class RegularSessionTask implements SessionTask {
                 }
 
                 throw new IllegalStateException(
-                        "Model step ended without tool calls or a final response: "
+                        "模型步骤既没有工具调用也没有最终响应："
                                 + modelStep.stopReason()
                 );
             } catch (CancellationRequestedException cancelled) {
@@ -347,14 +365,14 @@ public final class RegularSessionTask implements SessionTask {
      * @param store 状态存储
      * @param turn 轮次快照
      * @param step 当前步骤快照
-     * @param previousHash 上一步世界状态哈希
+     * @param diff 相对于上一步快照的分区化变化
      * @param now 记录时间
      */
     private static void recordWorldStateChange(
             AgentStateStore store,
             TurnContextSnapshot turn,
             StepContextSnapshot step,
-            String previousHash,
+            WorldStateDiff diff,
             Instant now
     ) {
         store.appendItem(
@@ -365,13 +383,13 @@ public final class RegularSessionTask implements SessionTask {
                 step.stepId(),
                 AgentItemType.WORLD_STATE_CHANGED,
                 EventPayloads.worldStateChanged(
-                        previousHash,
-                        step.worldState().hash(),
+                        diff.previousHash(),
+                        diff.currentHash(),
                         step.worldState().workspaceRevision()
                 ),
                 now
         );
-        if (!step.worldState().modelContext().isBlank()) {
+        if (!diff.modelContext().isBlank()) {
             store.appendTranscript(
                     UUID.randomUUID(),
                     turn.threadId(),
@@ -382,7 +400,7 @@ public final class RegularSessionTask implements SessionTask {
                     null,
                     null,
                     null,
-                    step.worldState().modelContext(),
+                    diff.modelContext(),
                     now
             );
         }
@@ -461,13 +479,13 @@ public final class RegularSessionTask implements SessionTask {
             Instant now
     ) {
         if (calls.size() != results.size()) {
-            throw new IllegalStateException("tool result count does not match tool call count");
+            throw new IllegalStateException("工具结果数量与工具调用数量不一致");
         }
         for (int index = 0; index < calls.size(); index++) {
             ModelToolCallOutput call = calls.get(index);
             ToolResult result = results.get(index);
             if (!call.callId().equals(result.callId())) {
-                throw new IllegalStateException("tool results lost model call order");
+                throw new IllegalStateException("工具结果顺序与模型调用顺序不一致");
             }
             store.appendTranscript(
                     UUID.randomUUID(), turn.threadId(), turn.turnId(), turn.taskId(), step.stepId(),
@@ -519,17 +537,4 @@ public final class RegularSessionTask implements SessionTask {
         );
     }
 
-    /**
-     * 查找最近一个已完成步骤的世界状态哈希。
-     *
-     * @param steps 任务步骤列表
-     * @return 最近哈希；无已完成步骤时返回空字符串
-     */
-    private static String lastWorldStateHash(List<AgentStep> steps) {
-        return steps.stream()
-                .filter(step -> step.status() == StepStatus.COMPLETED)
-                .reduce((left, right) -> right)
-                .map(AgentStep::worldStateHash)
-                .orElse("");
-    }
 }

@@ -4,7 +4,7 @@
 
 该模块是 Infinity Agent 的核心，负责把模型采样、工具调用、持久化状态和控制面操作编排为可中断、可恢复、可审计的长期任务。
 
-V3 的 Runtime 重点对齐 Codex 的以下设计思想：
+当前 Runtime 重点对齐 Codex 的以下设计思想：
 
 - Submission Loop：同一 Thread 的输入和中断有序分发；
 - SessionTask：不同工作流共享统一生命周期外壳；
@@ -87,6 +87,10 @@ Harness CAS：Task → RUNNING
 吸收 Steer 输入
     ↓
 捕获 StepContextSnapshot
+    ↓
+先持久化精确 WorldStateSnapshot
+    ↓
+仅把变化 Section 注入 Transcript
     ↓
 模型采样
     ↓
@@ -205,9 +209,11 @@ CAS 抢占恢复权并增加 attempt
 |---|---|
 | `StepContextFactory` | 捕获或恢复单次模型采样的固定环境和工具目录。 |
 | `StepContextSnapshot` | 保存 Turn、世界状态、工具目录、步骤号和综合指纹。 |
-| `TurnContextSnapshot` | 固定模型、预算、并行策略和任务 attempt。 |
-| `WorldStateProvider` | 提供 Workspace、规则和环境状态来源。 |
-| `WorldStateSnapshot` | 保存 Workspace 修订号、模型可见环境文本和哈希。 |
+| `TurnContextSnapshot` | 固定模型、预算、并行策略、任务 attempt 和 Thread 的 `WorkspaceRef`。 |
+| `WorldStateProvider` | 提供 Workspace、项目规则、Git 状态和环境分区来源。 |
+| `WorldStateSectionSnapshot` | 保存稳定 Section ID、比较状态、模型文本和分区指纹。 |
+| `WorldStateSnapshot` | 保存 Workspace 修订号、有序世界状态分区和整体指纹。 |
+| `WorldStateDiff` | 只渲染新增、变化或删除分区，避免重复注入稳定上下文。 |
 | `ToolCatalogProvider` | 提供每次采样可见的工具集合。 |
 | `ToolCatalogSnapshot` | 固定工具定义和真实工具实现的一致视图。 |
 
@@ -233,10 +239,25 @@ CAS 抢占恢复权并增加 attempt
 ## 6. 核心不变量
 
 1. 一个 Thread 同时只有一个活动 Task。
-2. 每个 Step 使用同一份工具目录和世界状态快照。
+2. 每个 Step 使用同一份工具目录和世界状态快照，并在模型请求前持久化。
 3. 工具执行前必须先持久化 `PLANNED`，派发时 CAS 为 `RUNNING`。
 4. 并行工具可以乱序完成，但结果必须按模型调用顺序回填。
 5. `RUNNING` 工具失去结果后只能变为 `UNKNOWN`。
 6. 非幂等 `UNKNOWN` 不得自动恢复。
 7. 任务终态由持久化 CAS 裁决，进程内锁不能替代数据库原子更新。
 8. 中断请求优先于晚到的成功或失败结果。
+
+
+## 7. 阶段四 Context Harness
+
+阶段四把世界状态从单一文本升级为稳定分区：
+
+```text
+security-boundary
+workspace
+project-instructions
+git-status
+repository-tools
+```
+
+首步全量注入，后续步骤根据上一已完成步骤的快照只注入变化分区。进程在模型请求期间崩溃时，恢复器仍能查询该 Step 实际使用的世界状态，判断是否可以续接、重新采样或阻断漂移。

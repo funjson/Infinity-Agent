@@ -37,7 +37,7 @@ dev.infinityagent.store.mysql
 
 | 表 | 作用 |
 |---|---|
-| `agent_thread` | 会话及当前模型配置。 |
+| `agent_thread` | 会话、当前模型配置、逻辑工作区和相对工作目录。 |
 | `agent_turn` | 用户轮次。 |
 | `agent_item` | 面向客户端和审计的追加事件。 |
 | `agent_task` | 任务状态、Lease、attempt 和进度。 |
@@ -45,6 +45,8 @@ dev.infinityagent.store.mysql
 | `agent_transcript` | Provider 无关的模型历史。 |
 | `agent_tool_execution` | 工具派发边界、参数原文、幂等性和终态。 |
 | `agent_input_queue` | 当前 Turn 的 Steer 输入。 |
+| `agent_context_snapshot` | 每个 Step 实际使用的世界状态版本和整体指纹。 |
+| `agent_context_section` | 世界状态分区顺序、比较状态、模型文本和分区指纹。 |
 
 ## 6. 事务与并发约束
 
@@ -57,4 +59,9 @@ dev.infinityagent.store.mysql
 ## 7. 数据库迁移
 
 - `V1__create_agent_core.sql`：Thread、Turn 和 Item 基础结构；
-- `V2__create_runtime_harness.sql`：Task、Step、Transcript、Tool Ledger 和 Input Queue。
+- `V2__create_runtime_harness.sql`：Task、Step、Transcript、Tool Ledger 和 Input Queue；
+- `V3__bind_thread_workspace.sql`：Thread 工作区逻辑绑定；
+- `V4__create_context_snapshots.sql`：Step 世界状态快照和有序分区。
+
+
+世界状态快照在模型请求发出前写入；最近已完成步骤查询用于下一 Step 的差异注入和进程恢复。分区正文使用 `LONGTEXT` 保真，Section ID 与顺序通过唯一键和主键约束。

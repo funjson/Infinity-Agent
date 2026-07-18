@@ -12,13 +12,15 @@ BUILD_DIR="${ROOT}/.build/v3-main-compile"
 STUB_SRC="${BUILD_DIR}/stubs-src"
 STUB_CLASSES="${BUILD_DIR}/stubs"
 
-if [[ ! -d "${CORE_BUILD}/runtime" ]]; then
+if [[ ! -f "${CORE_BUILD}/.complete" ]]; then
   "${ROOT}/scripts/runtime-acceptance.sh"
 fi
 
-# 阶段三控制面依赖真实模型适配模块，因此先使用 SDK 编译桩完成该模块编译。
-"${ROOT}/scripts/compile-model-openai-offline.sh" >/dev/null
+# 阶段三控制面依赖真实模型适配模块。只有完整标记不存在时才重建 SDK 编译桩。
 MODEL_OPENAI_BUILD="${ROOT}/.build/s3-model-openai"
+if [[ ! -f "${MODEL_OPENAI_BUILD}/.complete" ]]; then
+  "${ROOT}/scripts/compile-model-openai-offline.sh" >/dev/null
+fi
 
 rm -rf "${BUILD_DIR}"
 mkdir -p \
@@ -41,6 +43,8 @@ mkdir -p \
   "${STUB_SRC}/tools/jackson/databind/json" \
   "${STUB_SRC}/tools/jackson/databind" \
   "${STUB_CLASSES}" \
+  "${BUILD_DIR}/workspace" \
+  "${BUILD_DIR}/repository-tools" \
   "${BUILD_DIR}/store" \
   "${BUILD_DIR}/control"
 
@@ -421,7 +425,15 @@ cat > "${STUB_SRC}/tools/jackson/databind/JsonNode.java" <<'JAVA'
 package tools.jackson.databind;
 public class JsonNode {
     public JsonNode get(String fieldName) { return null; }
-    public boolean isTextual() { return false; }
+    public boolean isObject() { return false; }
+    public boolean isString() { return false; }
+    public boolean isTextual() { return isString(); }
+    public boolean isNull() { return false; }
+    public boolean isIntegralNumber() { return false; }
+    public boolean canConvertToInt() { return false; }
+    public int intValue() { return 0; }
+    public boolean isBoolean() { return false; }
+    public boolean booleanValue() { return false; }
     public String stringValue() { return ""; }
 }
 JAVA
@@ -438,18 +450,32 @@ JAVA
 find "${STUB_SRC}" -name '*.java' -print | sort > "${BUILD_DIR}/stub-sources.txt"
 javac -encoding UTF-8 -Xlint:all -Werror -d "${STUB_CLASSES}" @"${BUILD_DIR}/stub-sources.txt"
 
-CORE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake:${MODEL_OPENAI_BUILD}/model-openai:${MODEL_OPENAI_BUILD}/stubs"
+CORE_BASE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake"
+CORE_CP="${CORE_BASE_CP}:${MODEL_OPENAI_BUILD}/model-openai:${MODEL_OPENAI_BUILD}/stubs"
+
+find "${ROOT}/workspace-core/src/main/java" -name '*.java' -print | sort > "${BUILD_DIR}/workspace-sources.txt"
+javac -encoding UTF-8 -Xlint:all -Werror \
+  -cp "${STUB_CLASSES}:${CORE_BASE_CP}" \
+  -d "${BUILD_DIR}/workspace" \
+  @"${BUILD_DIR}/workspace-sources.txt"
+
+find "${ROOT}/tools-repository/src/main/java" -name '*.java' -print | sort > "${BUILD_DIR}/repository-tool-sources.txt"
+javac -encoding UTF-8 -Xlint:all -Werror \
+  -cp "${STUB_CLASSES}:${CORE_BASE_CP}:${BUILD_DIR}/workspace" \
+  -d "${BUILD_DIR}/repository-tools" \
+  @"${BUILD_DIR}/repository-tool-sources.txt"
 
 find "${ROOT}/store-mysql/src/main/java" -name '*.java' -print | sort > "${BUILD_DIR}/store-sources.txt"
 javac -encoding UTF-8 -Xlint:all -Werror \
-  -cp "${CORE_CP}:${STUB_CLASSES}" \
+  -cp "${STUB_CLASSES}:${CORE_CP}" \
   -d "${BUILD_DIR}/store" \
   @"${BUILD_DIR}/store-sources.txt"
 
 find "${ROOT}/control-plane/src/main/java" -name '*.java' -print | sort > "${BUILD_DIR}/control-sources.txt"
 javac -encoding UTF-8 -Xlint:all -Werror \
-  -cp "${CORE_CP}:${BUILD_DIR}/store:${STUB_CLASSES}" \
+  -cp "${STUB_CLASSES}:${CORE_CP}:${BUILD_DIR}/workspace:${BUILD_DIR}/repository-tools:${BUILD_DIR}/store" \
   -d "${BUILD_DIR}/control" \
   @"${BUILD_DIR}/control-sources.txt"
 
-echo "S3 MAIN SOURCE OFFLINE COMPILE PASSED"
+touch "${BUILD_DIR}/.complete"
+echo "S4 MAIN SOURCE OFFLINE COMPILE PASSED"

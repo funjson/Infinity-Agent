@@ -80,3 +80,25 @@ infinity:
           api-key: ${VLLM_API_KEY:local-token}
           timeout: ${VLLM_TIMEOUT:5m}
           strict-tool-schema: false
+
+    # 工作区根目录由控制面显式登记；模型只能选择逻辑标识和相对工作目录。
+    workspace:
+      default-id: ${INFINITY_WORKSPACE_DEFAULT_ID:default}
+      definitions:
+        default:
+          root: ${INFINITY_WORKSPACE_ROOT:.}
+          default-working-directory: ${INFINITY_WORKSPACE_CWD:.}
+      instruction-fallback-file-names: []
+      limits:
+        max-project-instruction-bytes: ${INFINITY_CONTEXT_MAX_PROJECT_INSTRUCTION_BYTES:32768}
+        max-context-bytes: ${INFINITY_CONTEXT_MAX_BYTES:65536}
+        max-file-read-bytes: ${INFINITY_CONTEXT_MAX_FILE_READ_BYTES:65536}
+        max-file-read-lines: ${INFINITY_CONTEXT_MAX_FILE_READ_LINES:400}
+        max-list-entries: ${INFINITY_CONTEXT_MAX_LIST_ENTRIES:500}
+        max-list-depth: ${INFINITY_CONTEXT_MAX_LIST_DEPTH:12}
+        max-search-files: ${INFINITY_CONTEXT_MAX_SEARCH_FILES:5000}
+        max-search-results: ${INFINITY_CONTEXT_MAX_SEARCH_RESULTS:100}
+        max-search-file-bytes: ${INFINITY_CONTEXT_MAX_SEARCH_FILE_BYTES:1048576}
+        max-git-output-bytes: ${INFINITY_CONTEXT_MAX_GIT_OUTPUT_BYTES:131072}
+        max-context-diff-entries: ${INFINITY_CONTEXT_MAX_DIFF_ENTRIES:200}
+        git-command-timeout: ${INFINITY_CONTEXT_GIT_TIMEOUT:10s}
