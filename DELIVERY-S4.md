@@ -1,0 +1,67 @@
+# Infinity Agent 阶段四交付清单
+
+## 1. 版本
+
+```text
+版本：0.5.0-SNAPSHOT
+Java：21
+Spring Boot：4.1.0
+数据库：MySQL 8.4
+阶段：Context Harness 与代码仓库只读能力
+```
+
+## 2. 新增模块
+
+```text
+workspace-core/
+tools-repository/
+```
+
+## 3. 核心交付
+
+- Thread 的 `WorkspaceRef` 逻辑绑定；
+- 工作区注册表、相对工作目录和安全显示路径；
+- 绝对路径、父目录跳转、敏感文件和符号链接逃逸防护；
+- `AGENTS.override.md`、`AGENTS.md` 和后备文件层级加载；
+- 文件列表、带行号读取和文本搜索；
+- Git status、diff、log 和工作区版本；
+- 稳定世界状态 Section、首步全量注入和后续差异注入；
+- Step 世界状态快照持久化与恢复；
+- MySQL V3、V4 Migration；
+- 六个代码仓库只读 Agent Tool；
+- Spring Boot 工作区配置和 HTTP Thread 绑定。
+
+## 4. 不包含内容
+
+阶段四不包含：
+
+- 文件创建、修改或删除；
+- `apply_patch`；
+- Shell、构建和测试执行；
+- Docker Sandbox Worker；
+- Git commit、push 或 PR；
+- 网络访问。
+
+这些副作用能力必须在后续阶段经过 Policy、Approval 和 Sandbox 才能加入。
+
+## 5. 验收命令
+
+```bash
+./scripts/verify-s4.sh
+./mvnw clean verify
+RUN_MYSQL_TESTS=true ./mvnw -pl store-mysql -am verify
+```
+
+## 6. 离线确定性验收
+
+```text
+Runtime/Harness：27 项
+Context Harness：5 项
+Workspace/Repository：24 项
+Repository Tool Contract：6 项
+MySQL Context Migration Contract：1 项
+```
+
+## 7. 直接 GitHub 交付
+
+阶段四变更通过 GitHub Git Data API 直接提交到 `dev-s4`，未使用 Workflow。完整可重建补丁位于 `delivery/phase4/`。
