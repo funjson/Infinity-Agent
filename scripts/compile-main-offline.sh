@@ -16,6 +16,10 @@ if [[ ! -d "${CORE_BUILD}/runtime" ]]; then
   "${ROOT}/scripts/runtime-acceptance.sh"
 fi
 
+# 阶段三控制面依赖真实模型适配模块，因此先使用 SDK 编译桩完成该模块编译。
+"${ROOT}/scripts/compile-model-openai-offline.sh" >/dev/null
+MODEL_OPENAI_BUILD="${ROOT}/.build/s3-model-openai"
+
 rm -rf "${BUILD_DIR}"
 mkdir -p \
   "${STUB_SRC}/jakarta/validation/constraints" \
@@ -434,7 +438,7 @@ JAVA
 find "${STUB_SRC}" -name '*.java' -print | sort > "${BUILD_DIR}/stub-sources.txt"
 javac -encoding UTF-8 -Xlint:all -Werror -d "${STUB_CLASSES}" @"${BUILD_DIR}/stub-sources.txt"
 
-CORE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake"
+CORE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake:${MODEL_OPENAI_BUILD}/model-openai:${MODEL_OPENAI_BUILD}/stubs"
 
 find "${ROOT}/store-mysql/src/main/java" -name '*.java' -print | sort > "${BUILD_DIR}/store-sources.txt"
 javac -encoding UTF-8 -Xlint:all -Werror \
@@ -448,4 +452,4 @@ javac -encoding UTF-8 -Xlint:all -Werror \
   -d "${BUILD_DIR}/control" \
   @"${BUILD_DIR}/control-sources.txt"
 
-echo "V3 MAIN SOURCE OFFLINE COMPILE PASSED"
+echo "S3 MAIN SOURCE OFFLINE COMPILE PASSED"

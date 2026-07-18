@@ -41,3 +41,42 @@ infinity:
       task-lease-duration: ${INFINITY_AGENT_TASK_LEASE_DURATION:30s}
       max-concurrent-tasks: ${INFINITY_AGENT_MAX_CONCURRENT_TASKS:8}
       submission-queue-capacity: ${INFINITY_AGENT_SUBMISSION_QUEUE_CAPACITY:512}
+
+    # 模型供应商默认全部关闭；只有显式启用的供应商才会创建 SDK 客户端。
+    models:
+      providers:
+        openai:
+          enabled: ${INFINITY_MODEL_OPENAI_ENABLED:false}
+          protocol: OPENAI_RESPONSES
+          base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+          api-key: ${OPENAI_API_KEY:}
+          timeout: ${OPENAI_TIMEOUT:2m}
+          strict-tool-schema: true
+        deepseek:
+          enabled: ${INFINITY_MODEL_DEEPSEEK_ENABLED:false}
+          protocol: OPENAI_CHAT_COMPLETIONS
+          base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+          api-key: ${DEEPSEEK_API_KEY:}
+          timeout: ${DEEPSEEK_TIMEOUT:2m}
+          strict-tool-schema: false
+        glm:
+          enabled: ${INFINITY_MODEL_GLM_ENABLED:false}
+          protocol: OPENAI_CHAT_COMPLETIONS
+          base-url: ${GLM_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
+          api-key: ${GLM_API_KEY:}
+          timeout: ${GLM_TIMEOUT:2m}
+          strict-tool-schema: false
+        kimi:
+          enabled: ${INFINITY_MODEL_KIMI_ENABLED:false}
+          protocol: OPENAI_CHAT_COMPLETIONS
+          base-url: ${KIMI_BASE_URL:https://api.moonshot.cn/v1}
+          api-key: ${KIMI_API_KEY:}
+          timeout: ${KIMI_TIMEOUT:2m}
+          strict-tool-schema: false
+        vllm:
+          enabled: ${INFINITY_MODEL_VLLM_ENABLED:false}
+          protocol: ${VLLM_PROTOCOL:OPENAI_RESPONSES}
+          base-url: ${VLLM_BASE_URL:http://localhost:8000/v1}
+          api-key: ${VLLM_API_KEY:local-token}
+          timeout: ${VLLM_TIMEOUT:5m}
+          strict-tool-schema: false

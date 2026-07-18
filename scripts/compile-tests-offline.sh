@@ -83,6 +83,7 @@ public final class Assertions {
     public static <T extends Throwable> T assertThrows(Class<T> expectedType, Executable executable) {
         return null;
     }
+    public static void assertDoesNotThrow(Executable executable) { }
 }
 JAVA
 
@@ -261,7 +262,8 @@ JAVA
 
 find "${STUB_SRC}" -name '*.java' -print | sort > "${BUILD_DIR}/stub-sources.txt"
 MAIN_STUBS="${MAIN_BUILD}/stubs"
-CORE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake"
+MODEL_OPENAI_BUILD="${ROOT}/.build/s3-model-openai"
+CORE_CP="${CORE_BUILD}/stubs:${CORE_BUILD}/logging:${CORE_BUILD}/domain:${CORE_BUILD}/model:${CORE_BUILD}/tool:${CORE_BUILD}/runtime:${CORE_BUILD}/fake:${MODEL_OPENAI_BUILD}/model-openai"
 
 javac -encoding UTF-8 -Xlint:all -Werror \
   -cp "${MAIN_STUBS}" \
@@ -298,10 +300,10 @@ find "${ROOT}" -type f \
   | grep -v '/\.build/' \
   | sort > "${BUILD_DIR}/test-sources.txt"
 
-TEST_CP="${STUB_CLASSES}:${BUILD_DIR}/jdbc:${CORE_CP}:${MAIN_BUILD}/store:${MAIN_BUILD}/control:${MAIN_STUBS}"
+TEST_CP="${MODEL_OPENAI_BUILD}/stubs:${STUB_CLASSES}:${BUILD_DIR}/jdbc:${CORE_CP}:${MAIN_BUILD}/store:${MAIN_BUILD}/control:${MAIN_STUBS}"
 javac -encoding UTF-8 -Xlint:all -Werror \
   -cp "${TEST_CP}" \
   -d "${BUILD_DIR}/tests" \
   @"${BUILD_DIR}/test-sources.txt"
 
-echo "V3 TEST SOURCE OFFLINE COMPILE PASSED"
+echo "S3 TEST SOURCE OFFLINE COMPILE PASSED"

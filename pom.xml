@@ -13,7 +13,7 @@
 
     <groupId>dev.infinityagent</groupId>
     <artifactId>infinity-agent-parent</artifactId>
-    <version>0.3.0-SNAPSHOT</version>
+    <version>0.4.0-SNAPSHOT</version>
     <packaging>pom</packaging>
     <name>Infinity Agent（无限 Agent）</name>
     <description>使用 Java、Spring Boot 和 MySQL 构建的多模型编程 Agent 运行时。</description>
@@ -25,6 +25,7 @@
         <module>tool-spi</module>
         <module>agent-runtime</module>
         <module>model-fake</module>
+        <module>model-openai</module>
         <module>store-mysql</module>
         <module>control-plane</module>
     </modules>

@@ -5,8 +5,8 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 ## 当前版本
 
 ```text
-版本：0.3.0-SNAPSHOT
-交付：V3 工程基线与 Agent Runtime/Harness
+版本：0.4.0-SNAPSHOT
+交付：阶段三真实模型双协议适配
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -34,6 +34,7 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 | `tool-spi` | 工具定义、副作用、并行性、幂等性和结果 | [模块说明](tool-spi/README.md) |
 | `agent-runtime` | Submission、Scheduler、Harness、Step、Tool 和 Recovery | [模块说明](agent-runtime/README.md) |
 | `model-fake` | 确定性和脚本化测试模型 | [模块说明](model-fake/README.md) |
+| `model-openai` | OpenAI Responses 与 Chat Completions 双协议适配 | [模块说明](model-openai/README.md) |
 | `store-mysql` | MySQL 状态、Lease、工具账本和输入队列 | [模块说明](store-mysql/README.md) |
 | `control-plane` | Spring Boot 4 API、Bean 组装、启动恢复和 Logback | [模块说明](control-plane/README.md) |
 
@@ -53,6 +54,18 @@ agent-runtime
 ```
 
 `agent-domain`、`model-spi` 和 `tool-spi` 不依赖 Spring。`agent-runtime` 不依赖 MySQL Driver、Spring Boot 或具体模型厂商 SDK。
+
+## 阶段三能力
+
+阶段三新增官方 OpenAI Java SDK 适配层，并保持 Runtime 与厂商协议解耦：
+
+- OpenAI 与兼容 Responses API 的服务使用 `OpenAiResponsesModelGateway`；
+- DeepSeek、GLM、Kimi 等兼容服务使用 `OpenAiChatCompletionsModelGateway`；
+- `RoutingModelGateway` 按 Thread 的 `providerId` 选择具体协议；
+- SDK 内置重试关闭，由 Agent Runtime 统一执行重试、退避和审计；
+- API Key 不进入日志、Transcript 或异常摘要。
+
+详细范围和验收标准见 [阶段三验收文档](docs/PHASE-3-ACCEPTANCE.md)。
 
 ## Runtime 主流程
 

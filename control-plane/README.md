@@ -79,3 +79,10 @@ docker compose up -d mysql
 ```
 
 默认配置位于 `src/main/resources/application.yml`。
+
+### 阶段三模型配置类型
+
+| 类型 | 职责 |
+|---|---|
+| `InfinityModelProperties` | 绑定供应商启用状态、协议、基础地址、凭证和请求超时。 |
+| `ModelGatewayConfiguration` | 组装 Fake、Responses 与 Chat Completions 网关，并创建统一路由。 |

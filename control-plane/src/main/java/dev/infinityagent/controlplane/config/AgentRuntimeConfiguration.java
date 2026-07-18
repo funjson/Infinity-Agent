@@ -3,7 +3,6 @@ package dev.infinityagent.controlplane.config;
 import dev.infinityagent.controlplane.bootstrap.RuntimeRecoveryStartup;
 import dev.infinityagent.controlplane.tool.EchoTool;
 import dev.infinityagent.model.ModelGateway;
-import dev.infinityagent.model.fake.gateway.DeterministicModelGateway;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
 import dev.infinityagent.runtime.api.AgentRuntime;
@@ -53,16 +52,6 @@ public class AgentRuntimeConfiguration {
     @Bean
     AgentHarnessConfig agentHarnessConfig(InfinityAgentRuntimeProperties properties) {
         return properties.toHarnessConfig();
-    }
-
-    /**
-     * 注册阶段三接入真实模型前使用的确定性模型网关。
-     *
-     * @return 确定性模型网关
-     */
-    @Bean
-    ModelGateway modelGateway() {
-        return new DeterministicModelGateway();
     }
 
     /**
