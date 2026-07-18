@@ -1,0 +1,79 @@
+package dev.infinityagent.model.openai.gateway;
+
+import dev.infinityagent.domain.cancellation.CancellationSignal;
+import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.exception.ModelException;
+import dev.infinityagent.model.output.ModelStep;
+import dev.infinityagent.model.output.ModelStopReason;
+import dev.infinityagent.model.output.ModelTextOutput;
+import dev.infinityagent.model.output.ModelUsage;
+import dev.infinityagent.model.request.ModelRequest;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class RoutingModelGatewayTest {
+    @Test
+    void 按供应商标识路由到对应网关() {
+        ModelGateway openai = (request, cancellationSignal) -> new ModelStep(
+                List.of(new ModelTextOutput("openai")),
+                ModelStopReason.FINAL,
+                ModelUsage.unknown()
+        );
+        ModelGateway deepseek = (request, cancellationSignal) -> new ModelStep(
+                List.of(new ModelTextOutput("deepseek")),
+                ModelStopReason.FINAL,
+                ModelUsage.unknown()
+        );
+        RoutingModelGateway gateway = new RoutingModelGateway(Map.of(
+                "openai", openai,
+                "deepseek", deepseek
+        ));
+
+        ModelStep result = gateway.generate(request("deepseek"), CancellationSignal.NONE);
+
+        assertEquals("deepseek", ((ModelTextOutput) result.outputs().getFirst()).text());
+        assertTrue(gateway.supports("openai"));
+    }
+
+    @Test
+    void 未注册供应商返回稳定模型异常() {
+        RoutingModelGateway gateway = new RoutingModelGateway(Map.of(
+                "openai",
+                (request, cancellationSignal) -> new ModelStep(
+                        List.of(),
+                        ModelStopReason.FINAL,
+                        ModelUsage.unknown()
+                )
+        ));
+
+        assertThrows(
+                ModelException.class,
+                () -> gateway.generate(request("unknown"), CancellationSignal.NONE)
+        );
+    }
+
+    private static ModelRequest request(String providerId) {
+        return new ModelRequest(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                1,
+                1,
+                "snapshot",
+                new ModelRef(providerId, "test-model"),
+                List.of(),
+                List.of(),
+                true,
+                128
+        );
+    }
+}
