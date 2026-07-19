@@ -7,7 +7,8 @@ import java.util.Objects;
 /**
  * 描述控制面登记的一个可信工作区根目录及其默认工作目录。
  *
- * <p>工作区根目录由管理员配置而不是由模型提供，因此它构成文件访问安全边界。</p>
+ * <p>工作区根目录由管理员配置而不是由模型提供，因此它构成文件访问安全边界。
+ * 默认工作目录属于跨平台逻辑配置，固定使用正斜杠表示。</p>
  */
 public record WorkspaceDefinition(
         String workspaceId,
@@ -53,6 +54,7 @@ public record WorkspaceDefinition(
                 throw new IllegalArgumentException("默认工作目录不能包含父目录跳转");
             }
         }
-        return path.normalize().toString().isBlank() ? "." : path.normalize().toString();
+        String result = path.normalize().toString().replace('\\', '/');
+        return result.isBlank() ? "." : result;
     }
 }

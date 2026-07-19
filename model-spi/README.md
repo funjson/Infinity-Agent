@@ -19,6 +19,7 @@ Responses Adapter              Chat Completions Adapter
 ```text
 dev.infinityagent.model
 ├── ModelGateway
+├── ModelProviderCatalog
 ├── exception    统一异常分类
 ├── message      统一消息历史
 ├── output       统一采样结果
@@ -33,6 +34,7 @@ dev.infinityagent.model
 | 类 | 职责 |
 |---|---|
 | `ModelGateway` | Runtime 调用任意模型 Provider 的唯一入口。实现需要支持取消并返回统一 `ModelStep`。 |
+| `ModelProviderCatalog` | 为管理界面或诊断提供供应商发现；不能授权 Thread，也不能替代精确 `ModelInfoCatalog`。 |
 
 ### protocol 与 exception
 
@@ -46,7 +48,7 @@ dev.infinityagent.model
 
 | 类 | 职责 |
 |---|---|
-| `ModelRequest` | 封装 Thread、Turn、Task、Step、消息、工具目录、并行开关和输出预算。 |
+| `ModelRequest` | 封装 Thread、Turn、Task、Step、Task fencing attempt、模型重试 attempt、冻结的 `ModelInfo`、可信基础指令、消息、工具目录和输出预算。两个 attempt 含义严格分离；安全摘要只显示消息和工具数量。 |
 | `ModelToolDefinition` | 向模型公开的工具名称、中文说明和 JSON Schema。 |
 
 ### message
@@ -55,11 +57,12 @@ dev.infinityagent.model
 |---|---|
 | `ModelMessage` | 所有 Provider 无关消息的密封接口。 |
 | `ModelRole` | 定义开发者、用户、助手和工具角色。 |
-| `DeveloperModelMessage` | 系统约束、环境变化和中断标记等高优先级消息。 |
-| `UserModelMessage` | 用户输入和 Steer 输入。 |
+| `DeveloperModelMessage` | 只承载来自可信控制面的开发者级约束。仓库内容和 Runtime 上下文不得提升为该角色。 |
+| `UserModelMessage` | 用户输入、Steer，以及由 Transcript 明确标识的 contextual user fragment。 |
 | `AssistantTextMessage` | 已持久化的助手文本。 |
 | `AssistantToolCallMessage` | 已持久化的助手工具调用及原始参数。 |
 | `ToolResultMessage` | 工具执行后回传给模型的观察结果。 |
+| `ProviderStateMessage` | 按 Transcript 顺序重建的供应商不透明状态，带归属、线协议、类型和可回放性。 |
 
 ### output
 
@@ -68,9 +71,23 @@ dev.infinityagent.model
 | `ModelOutput` | 单次采样输出项的密封接口。 |
 | `ModelTextOutput` | 普通助手文本输出。 |
 | `ModelToolCallOutput` | 结构化工具调用输出。 |
+| `ModelProviderStateOutput` | 供应商返回且后续 Turn 需要保真的有序不透明状态。 |
 | `ModelStep` | 一次完整采样，包含多个输出项、停止原因和 Token 用量。 |
 | `ModelStopReason` | 区分最终回答、需要工具、长度限制等停止原因。 |
 | `ModelUsage` | 统一记录输入、缓存输入、输出和推理 Token。 |
+
+### 4.1 停止原因契约
+
+| 停止原因 | Runtime 语义 |
+|---|---|
+| `FINAL` | 模型响应已完整结束，可进入最终回答收口。 |
+| `TOOL_CALLS` | 模型输出包含完整工具调用，Runtime 可在持久化调用事实后交给 Tool Harness。 |
+| `MAX_OUTPUT` | 响应因输出上限截断。已完成文本和 Provider State 可保留，但该响应的工具调用不得执行，也不得默认自动重试。 |
+| `FAILED` | 供应商明确报告当前响应失败。已完成非工具项可保留，该次工具调用不得执行，并由 Harness 以稳定错误码收口。 |
+
+`MAX_OUTPUT/FAILED` 表示供应商已返回的响应终态，不等同于连接超时、429 或可重试
+5xx。是否重试传输异常由 `ModelInvocationRuntime` 的错误分类决定；已形成这两个
+`ModelStopReason` 的响应不进入默认重试。
 
 ## 5. 扩展方式
 
@@ -81,3 +98,64 @@ dev.infinityagent.model
 3. 将厂商请求和响应映射为本模块类型；
 4. 保留厂商特有但后续轮次必须回放的扩展字段；
 5. 不把厂商 SDK 类型泄漏到 `agent-runtime`。
+
+## 6. 构建与测试
+
+本模块以 JUnit 验证模型协议对象的安全摘要。具体线协议映射由 `model-openai` 测试，Runtime 消费语义由
+`agent-runtime` 测试；新增默认方法、校验或状态转换后，必须继续在本模块补充真实 Surefire 测试。
+
+```bash
+./mvnw -B -ntp -pl model-spi -am verify
+```
+
+## 7. ModelInfo 与供应商状态
+
+本阶段把“供应商连接”“具体模型能力”“Runtime 本地工具执行策略”拆成三个独立概念：
+
+```text
+供应商连接（baseUrl、凭证、超时）
+        ↓ 路由
+ModelInfo（具体 modelId、线协议、模型能力、可信基础指令）
+        ↓ 转换为无凭证 TaskModelSnapshot 并在 Turn 开始时冻结
+ModelRequest
+
+Runtime 本地工具并发栅栏
+        └── 只决定本机工具如何执行，不决定线上 parallel_tool_calls 参数
+```
+
+| 类型 | 职责 |
+|---|---|
+| `ModelCapabilities` | 描述具体模型是否支持函数工具、协议级并行工具、严格 Schema 和推理状态回放。 |
+| `ModelInfo` | 绑定 `ModelRef`、模型协议、`ModelCapabilities` 和可信基础指令，并携带不含凭证的协议配置与 Provider 路由指纹。其安全摘要不展开指令正文。 |
+| `ModelInfoCatalog` | 在 Turn 创建和恢复时按精确 `ModelRef` 解析模型信息；未知模型直接拒绝。 |
+| `StaticModelInfoCatalog` | 测试或静态装配使用的不可变模型目录，不使用供应商级能力猜测。 |
+| `ProviderStateMessage` | 表示 Transcript 重建后需要交给协议适配器回放的不透明供应商状态。 |
+| `ModelProviderStateOutput` | 表示单次模型响应中按原始顺序产生、需要持久化的供应商状态。 |
+
+`ModelInfo.toTaskModelSnapshot()` 输出包含可信基础指令但不含 Provider 凭证的执行契约；恢复时先比较当前目录快照，完全一致后
+才由 `ModelInfo.fromTaskModelSnapshot()` 重建请求对象。Provider API Key 轮换不参与比较，协议、
+基础指令、四个能力位、Chat/Responses Profile 或 Route 指纹变化则必须阻断旧 Task。
+
+`ModelRequest` 把基础指令与普通消息显式分层，并校验正文必须与冻结的 `ModelInfo` 完全一致。
+`ModelRequestSecurityTest` 验证 `ModelInfo` 与 `ModelRequest` 的 `toString()` 不包含基础指令、消息正文
+或工具说明，避免 record 默认摘要绕过结构化日志约束。
+
+供应商状态的核心流程：
+
+```text
+Responses reasoning item / Chat reasoning_content
+        ↓ Adapter 保留原始 JSON 与归属
+ModelProviderStateOutput
+        ↓ Runtime 按响应顺序持久化
+Transcript PROVIDER_STATE
+        ↓ 重启后恢复
+ProviderStateMessage
+        ↓ 仅同 providerId + protocol + stateType 可回放
+下一次模型请求
+```
+
+该流程对应 Codex 保留 Responses reasoning item 的语义；Chat Completions 与多供应商支持是
+Infinity 工程适配。任何不可回放状态、跨供应商状态或能力不匹配都必须在发送请求前阻断。
+
+控制面准入必须调用 `ModelInfoCatalog.require(ModelRef)`；`ModelProviderCatalog.supports(providerId)`
+只表示供应商可发现，不代表任意模型 ID、能力或线协议已经登记。

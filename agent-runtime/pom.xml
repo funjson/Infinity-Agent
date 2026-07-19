@@ -37,5 +37,17 @@
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Runtime 验收使用确定性脚本模型；该依赖只存在于测试类路径，不反向污染生产边界。 -->
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>model-fake</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

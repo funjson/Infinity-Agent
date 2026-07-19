@@ -1,8 +1,8 @@
 package dev.infinityagent.controlplane.config;
 
-import dev.infinityagent.controlplane.bootstrap.RuntimeRecoveryStartup;
-import dev.infinityagent.controlplane.tool.EchoTool;
+import dev.infinityagent.controlplane.bootstrap.RuntimeRecoveryMonitor;
 import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
 import dev.infinityagent.runtime.api.AgentRuntime;
@@ -19,7 +19,6 @@ import dev.infinityagent.tool.AgentTool;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
 import java.util.List;
@@ -27,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 组装 Agent Runtime、Harness、调度器、模型和测试工具 Bean。
+ * 组装 Agent Runtime、Harness、调度器、模型和正式工具 Bean。
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(InfinityAgentRuntimeProperties.class)
@@ -62,17 +61,6 @@ public class AgentRuntimeConfiguration {
     @Bean(destroyMethod = "close")
     ExecutorService toolExecutor() {
         return Executors.newVirtualThreadPerTaskExecutor();
-    }
-
-    /**
-     * 注册阶段二验收使用的确定性回显工具。
-     *
-     * @param jsonMapper Spring Boot 4 默认提供的 Jackson 3 映射器
-     * @return 回显工具
-     */
-    @Bean
-    AgentTool echoTool(JsonMapper jsonMapper) {
-        return new EchoTool(jsonMapper);
     }
 
     /**
@@ -161,6 +149,7 @@ public class AgentRuntimeConfiguration {
     AgentHarness agentHarness(
             AgentStateStore stateStore,
             StepContextFactory stepContextFactory,
+            ModelInfoCatalog modelInfoCatalog,
             ModelInvocationRuntime modelInvocationRuntime,
             ToolCallRuntime toolCallRuntime,
             Clock clock
@@ -168,6 +157,7 @@ public class AgentRuntimeConfiguration {
         return new AgentHarness(
                 stateStore,
                 stepContextFactory,
+                modelInfoCatalog,
                 modelInvocationRuntime,
                 toolCallRuntime,
                 clock,
@@ -199,7 +189,7 @@ public class AgentRuntimeConfiguration {
      *
      * @param stateStore 状态存储
      * @param scheduler 任务调度器
-     * @param worldStateProvider 世界状态提供器
+     * @param modelInfoCatalog 当前节点可用的模型目录
      * @param config Harness 配置
      * @param clock 统一时钟
      * @return Agent Runtime 入口
@@ -208,21 +198,31 @@ public class AgentRuntimeConfiguration {
     AgentRuntime agentRuntime(
             AgentStateStore stateStore,
             AgentTaskScheduler scheduler,
-            WorldStateProvider worldStateProvider,
+            ModelInfoCatalog modelInfoCatalog,
             AgentHarnessConfig config,
             Clock clock
     ) {
-        return new AgentRuntime(stateStore, scheduler, worldStateProvider, config, clock);
+        return new AgentRuntime(
+                stateStore,
+                scheduler,
+                modelInfoCatalog,
+                config,
+                clock
+        );
     }
 
     /**
-     * 注册应用启动后的过期任务恢复入口。
+     * 注册启动扫描和周期扫描共用的失效租约恢复监视器。
      *
      * @param agentRuntime Agent 运行时入口
-     * @return 启动恢复组件
+     * @param properties Runtime 外部配置
+     * @return 可随 Spring 容器关闭的恢复监视器
      */
-    @Bean
-    RuntimeRecoveryStartup runtimeRecoveryStartup(AgentRuntime agentRuntime) {
-        return new RuntimeRecoveryStartup(agentRuntime);
+    @Bean(destroyMethod = "close")
+    RuntimeRecoveryMonitor runtimeRecoveryMonitor(
+            AgentRuntime agentRuntime,
+            InfinityAgentRuntimeProperties properties
+    ) {
+        return new RuntimeRecoveryMonitor(agentRuntime, properties.getRecoveryScanInterval());
     }
 }

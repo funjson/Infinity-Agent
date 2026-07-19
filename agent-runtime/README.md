@@ -71,9 +71,40 @@ submitTurn
 SessionSubmissionLoop（同一 Thread 串行）
     ↓
 是否存在活动任务？
-    ├── 是：条件写入 QueuedInput，作为 Steer
-    └── 否：创建 Turn/Task，提交 Scheduler
+    ├── 是：把输入写入该 Task attempt 的持久化收件箱
+    └── 否：在 Active Turn 事务中原子创建 Turn/Task/生命周期事件
+              ├── 成功：STARTED
+              └── 活动槽位并发冲突：重读一次当前活动任务
+                        ├── 条件入队成功：STEERED
+                        └── 任务已变化：保留原冲突失败，不循环投递
 ```
+
+Runtime 不提供绕过 `SessionSubmissionLoop` 的公开 Steer 写入口。调用方始终使用
+`submitTurn` 提交补充输入，由 Submission Loop 在同一 Thread 内决定启动新 Turn 还是
+写入活动 Task 的持久化收件箱。这样输入与并发中断、任务终结之间只有一条可解释的排序路径。
+
+`AgentRuntime.runTurn` 仅供模块测试与嵌入式诊断同步等待本地 Future，不属于生产控制面协议，
+也不能等待其他 Runtime 节点拥有的任务。生产入口只调用 `submitTurn` 并消费持久化回执与事件。
+
+新 Turn 不会在创建 Task 时抢先写入 USER Transcript。第一个模型步骤先固定 World State，
+再在同一事务中按 `CONTEXT → fresh USER` 写入模型历史。并发到达的 pending Steer 在 fresh
+input 完成首次采样前保持 `PENDING`；这对应 Codex `can_drain_pending_input` 的顺序语义。
+
+Task 创建阶段也不会预捕获 Workspace Revision。动态世界状态只在实际 Step 开始时捕获一次，
+随后与 Step 在模型请求前原子持久化。未完成 Step 恢复时重新捕获当前世界状态和工具目录，
+只有哈希、工具目录与该 Step 已持久化的 Workspace Revision 全部一致时才允许续接工具批次。
+
+单 JVM 的 Submission Loop 只能串行本节点输入，不能阻止另一 JVM 同时判断“没有活动任务”。
+Store 以 `ActiveTaskConflictException` 显式返回 Active Turn 槽位裁决；失败节点只重读一次并
+调用一次 `tryEnqueueInputForActiveTask`。不得解析数据库异常文本，也不得把连接失败、约束
+损坏或其他持久化异常转换为 Steer。
+
+相关安全日志事件：
+
+- `infinity.agent.input.start_conflict_resolved`：并发 START 失败输入已转入胜出任务；
+- `infinity.agent.input.start_conflict_unresolved`：胜出任务已结束或再次变化，原冲突继续失败。
+
+日志只包含 submission、Thread、Turn 和 Task 标识及稳定原因码，不记录用户输入正文。
 
 ### 4.2 普通任务循环
 
@@ -82,19 +113,21 @@ Scheduler 获取 Lease
     ↓
 Harness CAS：Task → RUNNING
     ↓
-恢复未完成 Tool Batch
+恢复未完成 Step（含 Tool Batch 与 FINAL_READY）
     ↓
-吸收 Steer 输入
+fresh input 已完成首次采样？
+    ├── 否：暂不领取 Steer
+    └── 是：认领并原子应用 Steer（PENDING → CLAIMED → APPLIED）
     ↓
 捕获 StepContextSnapshot
     ↓
-先持久化精确 WorldStateSnapshot
+原子持久化 Step、精确 WorldStateSnapshot 与上下文变化
     ↓
 仅把变化 Section 注入 Transcript
     ↓
 模型采样
     ↓
-持久化文本和 Tool Call
+把同一次模型响应的文本、私有状态和全部 Tool Call 作为一个批次持久化
     ↓
 ToolCallRuntime 并行/排他执行
     ↓
@@ -103,10 +136,29 @@ ToolCallRuntime 并行/排他执行
 继续采样或终结 Turn
 ```
 
+最终模型输出先把完整输出批次与 Step=`FINAL_READY` 原子提交。`RegularSessionTask` 只把
+最终 Step 标识和已持久化文本交还 Harness，不单独完成 Step。Harness 随后调用
+`finalizeFinalResponse`：存储层在同一 Task/Thread 锁与事务中完成 Step、推进
+`lastCompletedStep`，再检查晚到 Steer。没有 pending input 时同步完成 Task/Turn/Thread；
+存在 pending input 时也提交 Step 进度，但保持聚合为 `RUNNING` 并继续下一次采样。
+
+如果进程在原子收口前退出，恢复器直接重建 `FINAL_READY` 文本并再次进入同一收口事务，
+不会调用模型；事务提交后退出则不存在“Step 已完成但 Turn 未裁决”的半完成事实。
+`FINAL_READY` 是 Infinity 跨进程恢复检查点，对应 Codex 已完成 sampling、尚未结束 Turn
+收口的窗口，不声称 Codex 存在同名状态。
+
+当协议适配器返回 `MAX_OUTPUT` 或 `FAILED` 时，该次响应不是可继续执行的完整采样。
+`RegularSessionTask` 只收集已完成文本与可回放 Provider State，并忽略该响应中全部 Tool Call；
+`AgentHarness` 随后以 `finalizeModelResponseFailure` 在同一原子边界内追加安全完成项、把
+Step/Task/Turn/Thread 终结为 `FAILED` 并释放 Active Turn。该分支不进入
+`ModelInvocationRuntime` 重试，因此崩溃恢复也不会重新采样。MySQL 聚合事务是明确的
+**Infinity 工程适配**；它保留 Codex“已完成 Output Item 是事实，只有
+`response.completed` 构成正常采样终点”的参考语义。
+
 ### 4.3 中断
 
 ```text
-写 Task=INTERRUPTING
+原子提交 Task=INTERRUPTING + TASK_CANCELLATION_REQUESTED
     ↓
 触发本地 CancellationSignal
     ↓
@@ -122,6 +174,22 @@ RUNNING Tool → UNKNOWN
 CAS：Task → ABORTED
 ```
 
+中断请求通过 `AgentStateStore.requestTaskInterruption` 提交。该命令携带当前 task attempt
+作为 fencing token；状态迁移与取消请求 Item 要么同时可见，要么同时回滚。相同 attempt
+的并发或重复请求只允许第一次返回 `REQUESTED` 并追加一条审计事实，后续返回
+`ALREADY_REQUESTED`；旧 attempt、终态任务或失去状态竞争时返回 `LOST_RACE`。Scheduler、
+Submission Loop、Lease 丢失处理和 Harness 收口都必须经过该入口，不能各自拼接状态 CAS
+与 Item 追加。
+
+Codex 可验证的参考语义是：取消令牌只接受一次取消，Session 等待协作式退出后按需强制
+终止，并最终只发布一个 Turn 中断终态。`INTERRUPTING`、task attempt、MySQL 行锁以及
+`TASK_CANCELLATION_REQUESTED` 是为多 JVM 持久化该顺序增加的 **Infinity 工程适配**，
+不声明 Codex 使用同名数据库状态或审计事件。
+
+中断标记使用 `TranscriptEntryType.CONTEXT` 持久化，并以
+`<turn_aborted>...</turn_aborted>` 包裹。它明确告诉下一次模型采样：用户主动中断了
+上一轮，正在运行的工具或命令可能仍在后台继续或只完成部分操作，必须重新检查真实状态。
+
 ### 4.4 崩溃恢复
 
 ```text
@@ -129,12 +197,67 @@ CAS：Task → ABORTED
     ↓
 CAS 抢占恢复权并增加 attempt
     ↓
+同一原子边界迁移 Task/Step/Tool、推进 Turn/Thread 并追加 RECOVERY_STARTED
+    ↓
 遗留 RUNNING Tool → UNKNOWN
     ↓
 存在非幂等 UNKNOWN？
     ├── 是：RECONCILIATION_REQUIRED
-    └── 否：重新排队，逐调用安全重放
+    └── 否：CAS：当前 attempt 的 RECOVERING → QUEUED
+              ├── 成功：逐调用安全重放
+              └── 失败：释放恢复 Lease，不把并发中断或终结后的任务重新提交
 ```
+
+恢复后新采样序号使用历史 `max(step.sequence) + 1`，而不是只看
+`lastCompletedStep + 1`。崩溃留下的 `ABORTED` Step 仍然占用一次采样预算，避免在新
+attempt 中重复使用旧序号，也使最大步骤限制对失败和恢复保持一致。
+
+`AgentStateStore` 不暴露“先改 Task、再改 Turn、最后补 Item”一类无 fencing 的兼容
+写入口。Runtime 只能提交 `requestTaskInterruption`、`beginTaskRecovery`、
+`prepareModelStep`、`persistModelOutputBatch`、`finalizeFinalResponse`、
+`finalizeModelResponseFailure` 和 `finalizeTask`
+等聚合命令；内存实现与 MySQL 实现必须提供
+相同的可观察边界。这样确定性测试不会因为绕过生产事务而掩盖半完成恢复状态。
+
+### 4.5 调度器清理失败语义
+
+> **Infinity 工程适配：** 以下 Lease、到期恢复和 completion 收口用于 Java 多线程与
+> MySQL 多实例部署，不描述成 Codex 的原生持久化实现。它保留的 Codex 参考语义是：
+> 中断先关闭执行边界、任务终态只收口一次，后台执行的晚到结果不能反转已确定事实。
+
+```text
+Task 已由 Harness 写入业务终态
+    ↓
+Scheduler 尝试释放持久化 Lease
+    ├── 成功：正常移除本地映射与容量槽位
+    └── 失败：记录安全结构化事件，保留 Lease 等待 expires_at 到期
+                    ↓
+              仍然移除本地映射、释放容量并完成 completion
+```
+
+Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态。因而
+`releaseTaskLease` 失败不能把已经完成的任务改写成失败，也不能阻止 JVM 内资源回收。
+准入回滚时使用相同原则：即使 Lease 释放失败，任务句柄也以原准入异常完成，本地活动
+映射和准入槽位仍必须释放。
+
+强制中断先请求 Harness 关闭工具派发边界并持久化中断事实；如果该事务失败，Scheduler
+仍会取消执行 Future、清理本地资源，并通过 completion 暴露终态事务异常。后续是否恢复
+由持久化 Task 状态、attempt fencing 与 Lease 到期共同裁决，不在调度器内猜测业务终态。
+
+相关安全日志事件：
+
+- `infinity.agent.task.cancellation_requested`：本地 Scheduler 首次提交中断请求；
+- `infinity.agent.task.remote_cancellation_requested`：非 Lease Owner 首次提交跨节点中断请求；
+- `infinity.agent.task.admission_lease_release_failed`：准入回滚时 Lease 释放失败；
+- `infinity.agent.task.admission_finalization_failed`：准入拒绝后的持久化补偿失败，原始提交仍会收到失败；
+- `infinity.agent.task.completion_lease_release_failed`：任务完成清理时 Lease 释放失败；
+- `infinity.agent.task.abort_finalization_failed`：Harness 未能持久化强制中断终态。
+- `infinity.agent.recovery.final_ready_resumed`：恢复器重建已持久化最终文本并交还原子收口，未重新调用模型，也未提前完成 Step。
+- `infinity.agent.final_response.input_pending`：FINAL_READY Step 已原子完成，但事务发现晚到 Steer，Task 保持运行并继续采样。
+- `infinity.agent.final_response.lost_race`：最终响应收口失去 task attempt 或状态裁决权，只重读持久化赢家。
+- `infinity.agent.model.response_terminated`：采样以 `MAX_OUTPUT/FAILED` 终止，只记录错误码与各类项目数量。
+- `infinity.agent.model.response_failure_finalized`：安全完成项与失败聚合已在同一存储边界内收口。
+- `infinity.agent.recovery.model_incompatible`：当前节点模型快照不兼容，恢复器在抢占 Lease 前跳过任务；只记录 attempt 与稳定漂移分类。
 
 ## 5. 类说明
 
@@ -167,8 +290,12 @@ CAS 抢占恢复权并增加 attempt
 |---|---|
 | `FatalToolExecutionException` | 工具破坏 Runtime 不变量，当前任务必须失败。 |
 | `MaximumStepsExceededException` | Agent 超出步骤预算。 |
+| `ModelResponseTerminatedException` | 表示供应商响应以 MAX_OUTPUT 或 FAILED 非正常结束，并携带已完成输出交给 Harness 原子收口。 |
+| `ModelConfigurationDriftException` | 当前节点模型配置与 Turn 冻结快照不兼容，稳定返回 `MODEL_CONFIGURATION_DRIFT`。 |
+| `ModelConfigurationDriftKind` | 区分模型删除、协议、四个能力位、Profile、Route 与任务配置漂移。 |
 | `ReconciliationRequiredException` | 外部副作用无法确认，需要人工对账。 |
 | `TaskLeaseUnavailableException` | 当前节点未获得任务独占 Lease。 |
+| `UserInputRejectedException` | 在 Submission mutation 前以稳定错误码拒绝纯空白或超过 Codex 字符上限的输入。 |
 
 ### harness
 
@@ -176,8 +303,8 @@ CAS 抢占恢复权并增加 attempt
 |---|---|
 | `AgentHarness` | 统一任务启动、成功、失败、中断和对账终态，并以 CAS 解决并发终态竞争。 |
 | `SessionTask` | 可扩展工作流接口，对应普通执行、审查、压缩等任务类型。 |
-| `RegularSessionTask` | 实现模型—工具—观察循环、Steer 安全点和未完成工具批次恢复。 |
-| `SessionTaskResult` | SessionTask 正常退出时交给 Harness 的最终文本。 |
+| `RegularSessionTask` | 实现模型—工具—观察循环、fresh input/Steer 顺序、未完成 Step 与 FINAL_READY 恢复。 |
+| `SessionTaskResult` | SessionTask 正常退出时交给 Harness 的 FINAL_READY Step 标识和已持久化最终文本。 |
 | `TaskExecutionContext` | 向 SessionTask 提供存储、步骤工厂、模型运行时、工具运行时和时钟。 |
 
 ### model
@@ -186,12 +313,13 @@ CAS 抢占恢复权并增加 attempt
 |---|---|
 | `ModelInvocationRuntime` | 执行模型调用、分类可重试异常、实施指数退避并记录事件。 |
 | `TranscriptMapper` | 把持久化 Transcript 重建为 Provider 无关消息。 |
+| `TurnModelSnapshotResolver` | 创建包含可信基础指令但不含 Provider 凭证的 Task 模型快照；恢复或采样前验证当前节点兼容，并从持久化快照重建 `ModelInfo`。 |
 
 ### scheduler
 
 | 类 | 职责 |
 |---|---|
-| `AgentTaskScheduler` | 有界准入、全局并发限制、任务 Lease、心跳、跨节点中断和资源释放。 |
+| `AgentTaskScheduler` | 有界准入、全局并发限制、任务 Lease、心跳、跨节点中断，以及不依赖 Lease 释放成功的本地资源收口。 |
 | `TaskHandle` | 统一表示本地可等待任务和远端分离任务。 |
 | `ActiveTaskHandle` | 描述 Thread 当前活动 Task、Turn 和句柄。 |
 
@@ -209,7 +337,8 @@ CAS 抢占恢复权并增加 attempt
 |---|---|
 | `StepContextFactory` | 捕获或恢复单次模型采样的固定环境和工具目录。 |
 | `StepContextSnapshot` | 保存 Turn、世界状态、工具目录、步骤号和综合指纹。 |
-| `TurnContextSnapshot` | 固定模型、预算、并行策略、任务 attempt 和 Thread 的 `WorkspaceRef`。 |
+| `TurnContextSnapshot` | 固定模型、预算、并行策略、任务 attempt 和 Thread 的逻辑 `WorkspaceRef`；不保存动态内容修订。 |
+| `TurnConfigurationFingerprint` | 使用持久化模型快照、工作区、预算与本地工具策略计算稳定 Turn 指纹。 |
 | `WorldStateProvider` | 提供 Workspace、项目规则、Git 状态和环境分区来源。 |
 | `WorldStateSectionSnapshot` | 保存稳定 Section ID、比较状态、模型文本和分区指纹。 |
 | `WorldStateSnapshot` | 保存 Workspace 修订号、有序世界状态分区和整体指纹。 |
@@ -231,21 +360,52 @@ CAS 抢占恢复权并增加 attempt
 | 类 | 职责 |
 |---|---|
 | `TaskRecoveryCoordinator` | 扫描失效 Lease，根据工具幂等性选择重放、中断补偿或人工对账。 |
-| `AgentStateStore` | 定义 Thread、Turn、Task、Step、Transcript、Item、Tool Ledger、Lease 和输入队列的持久化端口。 |
-| `InMemoryAgentStateStore` | 线程安全的内存实现，用于离线验收和单元测试。 |
+| `AgentStateStore` | 定义 Thread、Active Turn、Task attempt、Step、Transcript、Item、Tool Ledger、Lease 和持久化收件箱端口；跨聚合行为只暴露带 attempt fencing 的原子命令。 |
+| `InMemoryAgentStateStore` | 线程安全的内存实现，用于单元测试和确定性场景验收。 |
+| `ActiveTaskCreation` | 原子创建唯一活动 Turn、Task 与初始生命周期 Item 的命令；首条 Context/User Transcript 由真实模型 Step 写入。 |
+| `ActiveTaskConflictException` | 显式表达 Active Turn 槽位已被并发提交占用；只有该裁决允许 Submission Loop 尝试一次 Steer。 |
+| `TranscriptWrite` | 在聚合命令中承载一条待追加的模型可见历史，关联标识和 attempt 由外层事务统一提供。 |
+| `ItemWrite` | 在聚合命令中承载一条待追加的生命周期事件，避免调用方混入其他 Task 数据。 |
+| `ModelStepPreparation` | 在模型请求前原子提交 Step、不可变世界状态，以及按 `CONTEXT → USER` 排序的模型历史。 |
+| `ModelOutputBatch` | 在工具派发前原子提交一次模型响应完整输出的命令。 |
+| `ModelResponseFailureFinalization` | 在同一事务中持久化非正常模型响应的已完成输出、关闭 Step 并终结 Task/Turn/Thread。 |
+| `FinalResponseFinalization` | 在同一事务中完成 FINAL_READY Step、推进任务进度并裁决成功终态或继续晚到 Steer。 |
+| `TaskFinalization` | 原子收口 Task、Turn、Thread、终态历史并释放 Active Turn 槽位的命令。 |
+| `TaskFinalizationOutcome` | 区分终结成功、attempt/状态竞争失败，以及存在晚到 Steer 需继续同一 Task。 |
+| `TaskInterruptionRequest` | 携带 task attempt 与安全取消 Item，原子请求任务进入 INTERRUPTING。 |
+| `TaskInterruptionOutcome` | 区分首次中断请求、同 attempt 幂等重复请求和失去裁决权。 |
 | `Hashing` | 提供稳定 SHA-256 指纹。 |
 | `Sleeper` | 抽象模型重试等待，便于测试替换。 |
 
 ## 6. 核心不变量
 
 1. 一个 Thread 同时只有一个活动 Task。
-2. 每个 Step 使用同一份工具目录和世界状态快照，并在模型请求前持久化。
+2. Task 创建不得预捕获世界状态；每个真实采样 Step 只捕获一份工具目录和世界状态快照，并在模型请求前持久化。
 3. 工具执行前必须先持久化 `PLANNED`，派发时 CAS 为 `RUNNING`。
 4. 并行工具可以乱序完成，但结果必须按模型调用顺序回填。
 5. `RUNNING` 工具失去结果后只能变为 `UNKNOWN`。
 6. 非幂等 `UNKNOWN` 不得自动恢复。
 7. 任务终态由持久化 CAS 裁决，进程内锁不能替代数据库原子更新。
-8. 中断请求优先于晚到的成功或失败结果。
+8. 中断请求的 `INTERRUPTING` 状态与 `TASK_CANCELLATION_REQUESTED` Item 必须原子提交；
+   相同 task attempt 的并发或重复请求只能形成一条审计事实，并优先于晚到的成功或失败结果。
+9. Active Turn 槽位、任务创建与初始生命周期 Item 必须在同一持久化事务中提交；首条模型历史只允许由 `prepareModelStep` 按 `CONTEXT → USER` 顺序写入。
+10. Task attempt 是所有异步写入的 fencing token；旧 attempt 的晚到结果必须被拒绝。
+    模型供应商重试使用独立的 model attempt，不得改变或替代 Task attempt。
+11. 世界状态快照只允许首次写入或相同内容幂等重放，不允许覆盖既有 Step 事实。
+12. 任务完成前必须再次检查持久化收件箱；存在未应用 Steer 时继续同一 Task，而不是释放 Active Turn。
+13. Lease 释放失败不得覆盖已持久化业务终态，也不得泄漏本地活动映射、容量槽位或 completion。
+14. Harness 强制中断失败时仍必须取消执行 Future；错误通过 completion 暴露并等待持久化恢复裁决。
+15. Turn 创建时把 `ModelInfo` 转成包含可信基础指令但不含 Provider 凭证的 `TaskModelSnapshot` 并随 Task 持久化；恢复节点在认领 Lease 前校验协议、基础指令、四个能力位、Profile 与 Route，采样时从持久化快照重建 `ModelInfo`。基础指令变化稳定分类为 `BASE_INSTRUCTIONS_CHANGED`，API Key 轮换不构成漂移。
+16. `ModelProviderStateOutput` 按模型原始输出顺序追加为 `PROVIDER_STATE` Transcript，`TranscriptMapper` 只重建带完整归属元数据的 `ProviderStateMessage`。
+17. 跨 JVM START 竞争只有一个任务可以占用 Active Turn 槽位；失败方只允许对胜出任务进行一次条件 Steer，其他持久化异常必须失败。
+
+Codex 在内存 TurnContext 中直接持有 `ModelInfo` 与 Model Provider，并把 base instructions 作为
+请求顶层指令和 Session 恢复事实。Infinity 为 Java/MySQL 跨进程恢复持久化包含基础指令但无 Provider
+凭证的 Task 模型快照，并在当前节点兼容后使用现有 Provider 客户端执行；
+这是明确的 Infinity 工程适配，不声称 Codex 使用同一数据库结构。
+
+基础指令正文不会写入 Runtime 结构化日志。`TaskModelSnapshot`、`ModelInfo` 和 `ModelRequest`
+均覆盖安全摘要；Turn 配置指纹只使用基础指令 SHA-256，不把正文放入中间字符串。
 
 
 ## 7. 阶段四 Context Harness
@@ -261,3 +421,24 @@ repository-tools
 ```
 
 首步全量注入，后续步骤根据上一已完成步骤的快照只注入变化分区。进程在模型请求期间崩溃时，恢复器仍能查询该 Step 实际使用的世界状态，判断是否可以续接、重新采样或阻断漂移。
+
+## 8. 构建与测试
+
+测试类路径使用 Logback 作为 SLF4J 后端，确保调度、中断和恢复场景实际经过与生产控制面相同的日志门面；测试配置仍不得输出 Prompt、工具参数或工具原始结果。
+
+Runtime 生产代码只依赖 `model-spi`；确定性 `model-fake` 仅以 test scope 进入测试类路径。`RuntimeAcceptanceMain` 和 `ContextHarnessAcceptanceMain` 保留可读场景编排，由 `RuntimeHarnessAcceptanceTest` 接入 JUnit/Surefire，任一失败都会使 Maven Reactor 失败。`AgentTaskSchedulerReliabilityTest` 使用真实 Harness、SessionTask 与内存存储，只在存储端口边界注入故障，覆盖完成后 Lease 释放失败、准入回滚清理失败、协作式取消终结失败和强制中断终结失败。
+
+完整模块测试：
+
+```bash
+./mvnw -B -ntp -pl agent-runtime -am test
+```
+
+单独执行 Runtime 或 Context Harness 场景：
+
+```bash
+bash scripts/runtime-acceptance.sh
+bash scripts/context-harness-acceptance.sh
+```
+
+手工运行 `main()` 只用于诊断输出，不构成正式验收结论。

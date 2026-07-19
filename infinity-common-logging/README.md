@@ -64,3 +64,18 @@ LOGGER.info(
 禁止记录：用户提示词、源码正文、工具原始参数、工具原始输出、API Key、Token、Secret 和供应商原始错误响应。
 
 业务模块不得直接使用 `LoggerFactory`、`System.out`、`System.err` 或 `printStackTrace()`。
+
+## 7. 构建与测试
+
+模块使用 JUnit 和测试作用域的 Logback 验证以下行为：
+
+- Agent 关联字段进入单条日志事件的 MDC；
+- 日志调用结束后恢复进入作用域前的 MDC，避免线程复用串线；
+- 详情中的换行、回车和制表符被清理，超长详情被截断；
+- 异常日志只记录异常类型，不记录可能包含提示词、源码或凭证的异常正文。
+
+测试依赖中的 Logback 只用于验证 SLF4J 门面；生产后端仍由可运行应用负责装配。
+
+```bash
+./mvnw -B -ntp -pl infinity-common-logging -am verify
+```

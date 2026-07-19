@@ -52,7 +52,7 @@ Rollout/Recovery 基础
 ### 验收标准
 
 - `./scripts/verify-phase2.sh` 通过；
-- 25 个 Runtime/Harness Case 全部通过；
+- Runtime JUnit 与 30 个 Harness 场景全部通过，其中包含 `MAX_OUTPUT/FAILED` 非正常模型响应的原子失败收口；
 - 并行 Tool 重叠但结果有序；
 - 强制中断只有一个持久化终态；
 - 晚到 Tool 成功不能覆盖 `UNKNOWN`；
@@ -76,11 +76,10 @@ Provider Metadata
 - `OpenAiResponsesModelGateway`；
 - `OpenAiChatCompletionsModelGateway`；
 - OpenAI、DeepSeek、GLM、Kimi、vLLM 配置；
-- 流式文本和 Tool Arguments 重组；
 - 厂商扩展字段 Round-trip；
 - Provider Capability；
 - 429/5xx/Timeout/Cancel 分类；
-- WireMock 协议契约测试。
+- 本机回环 HTTP 线协议契约测试。
 
 ### 验收标准
 
@@ -90,6 +89,12 @@ Provider Metadata
 - API Key 不进入日志或数据库；
 - 可重试模型错误按退避策略执行；
 - 不支持 `/responses` 的服务不会被错误路由。
+
+### 当前明确边界
+
+阶段三已经完成同步双协议与供应商状态回放，但尚未实现 Responses/Chat 的流式文本和
+Tool Arguments 增量重组。该能力只能在后续协议增强阶段基于两种真实线协议分别实现，
+不能通过普通文本回调或测试桩冒充为已完成。
 
 ## 阶段 4：Context Harness 与只读代码仓库（当前交付）
 

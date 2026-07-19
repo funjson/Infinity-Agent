@@ -4,23 +4,23 @@ import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
 import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.recovery.TaskRecoveryCoordinator;
+import dev.infinityagent.runtime.model.TurnModelSnapshotResolver;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
-import dev.infinityagent.runtime.step.TurnContextSnapshot;
-import dev.infinityagent.runtime.step.WorldStateProvider;
+import dev.infinityagent.runtime.step.TurnConfigurationFingerprint;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.ActiveTaskCreation;
+import dev.infinityagent.runtime.store.ItemWrite;
 import dev.infinityagent.runtime.submission.SessionSubmissionLoop;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
-import dev.infinityagent.runtime.support.Hashing;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
-import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.task.TaskStatus;
 import dev.infinityagent.domain.thread.ThreadStatus;
-import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
-import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.model.info.ModelInfoCatalog;
+import dev.infinityagent.domain.model.TaskModelSnapshot;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -33,13 +33,14 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 提供创建轮次、提交任务、Steer、中断和恢复的 Runtime 门面。
+ * 提供创建轮次、提交任务、中断和恢复的 Runtime 门面。
  */
 public final class AgentRuntime implements AutoCloseable {
     private final AgentStateStore stateStore;
     private final AgentTaskScheduler scheduler;
     private final TaskRecoveryCoordinator recoveryCoordinator;
-    private final WorldStateProvider worldStateProvider;
+    private final ModelInfoCatalog modelInfoCatalog;
+    private final TurnModelSnapshotResolver modelSnapshotResolver;
     private final AgentHarnessConfig config;
     private final Clock clock;
     private final Map<UUID, SessionSubmissionLoop> submissionLoops = new ConcurrentHashMap<>();
@@ -50,26 +51,32 @@ public final class AgentRuntime implements AutoCloseable {
      *
      * @param stateStore 持久化状态端口
      * @param scheduler 有界任务调度器
-     * @param worldStateProvider 世界状态提供器
+     * @param modelInfoCatalog 当前节点可用的模型目录
      * @param config Runtime 限制和预算
      * @param clock 统一时钟
      */
     public AgentRuntime(
             AgentStateStore stateStore,
             AgentTaskScheduler scheduler,
-            WorldStateProvider worldStateProvider,
+            ModelInfoCatalog modelInfoCatalog,
             AgentHarnessConfig config,
             Clock clock
     ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
-        this.worldStateProvider = Objects.requireNonNull(
-                worldStateProvider,
-                "worldStateProvider must not be null"
+        this.modelInfoCatalog = Objects.requireNonNull(
+                modelInfoCatalog,
+                "modelInfoCatalog must not be null"
         );
+        this.modelSnapshotResolver = new TurnModelSnapshotResolver(this.modelInfoCatalog);
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-        this.recoveryCoordinator = new TaskRecoveryCoordinator(stateStore, scheduler, clock);
+        this.recoveryCoordinator = new TaskRecoveryCoordinator(
+                stateStore,
+                scheduler,
+                modelSnapshotResolver,
+                clock
+        );
     }
 
     /**
@@ -86,10 +93,11 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /**
-     * 同步提交并等待一个 Agent Turn 到达持久化终态。
+     * 同步提交并等待一个 Agent Turn 到达持久化终态，仅供模块测试和嵌入式诊断使用。
      *
      * <p>当提交被 Steer 到其他节点持有的任务时，本节点没有本地 Future 可等待，
-     * 因而要求调用方改用异步提交并消费持久化事件。</p>
+     * 因而要求调用方改用异步提交并消费持久化事件。生产控制面不暴露该阻塞入口；
+     * 对外协议只接受异步 {@link #submitTurn(RunTurnCommand)} 并返回持久化回执。</p>
      *
      * @param command 轮次提交命令
      * @return 任务终态结果
@@ -117,29 +125,6 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /**
-     * 将补充用户消息直接写入指定 Turn 的输入队列。
-     *
-     * <p>该低层入口不会创建新 Task；消息只会在 Agent Loop 的安全点被吸收，
-     * 避免在模型采样或工具派发中途改变当前 Step 语义。</p>
-     *
-     * @param threadId 会话标识
-     * @param turnId 目标轮次标识
-     * @param message 补充用户消息
-     */
-    public void steer(UUID threadId, UUID turnId, String message) {
-        Objects.requireNonNull(threadId, "threadId must not be null");
-        Objects.requireNonNull(turnId, "turnId must not be null");
-        Objects.requireNonNull(message, "message must not be null");
-        stateStore.enqueueInput(
-                UUID.randomUUID(),
-                threadId,
-                turnId,
-                message,
-                false,
-                clock.instant()
-        );
-    }
     /**
      * 请求中断指定 Agent 任务。
      *
@@ -177,8 +162,10 @@ public final class AgentRuntime implements AutoCloseable {
     /**
      * 在没有活动任务时原子化准备新的 Turn、Task、Transcript 和生命周期事件。
      *
-     * <p>该方法只由 Thread 专属 Submission Loop 调用，因此同一 Thread 内不会并发
-     * 创建两个新任务；跨 JVM 唯一执行权仍由后续任务 Lease 保证。</p>
+     * <p>该方法只由 Thread 专属 Submission Loop 调用，因此当前 JVM 内不会并发创建
+     * 两个新任务。跨 JVM 的同时 START 由 Store 的 Active Turn 槽位事务裁决；失败节点
+     * 收到显式冲突后可以重读并条件投递一次 Steer。Lease 只保护后续执行权，不能替代
+     * Turn/Task 创建唯一性。</p>
      *
      * @param command 新轮次提交命令
      * @return 已进入 QUEUED 状态的持久化任务
@@ -197,76 +184,46 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         Instant now = clock.instant();
-        stateStore.createTurn(command.turnId(), thread.id(), command.userMessage(), now);
-        stateStore.updateTurnStatus(command.turnId(), TurnStatus.QUEUED, now);
-
-        String configurationFingerprint = configurationFingerprint(
-                thread.modelRef(),
-                thread.workspaceRef()
-        );
-        TurnContextSnapshot provisional = new TurnContextSnapshot(
-                thread.id(),
-                command.turnId(),
-                command.taskId(),
-                thread.modelRef(),
+        // 模型执行契约在 Turn 创建时冻结为无凭证快照并随 Task 持久化；后续 Step
+        // 只允许当前节点证明兼容，不能用热更新后的目录覆盖历史协议或能力。
+        TaskModelSnapshot modelSnapshot = modelSnapshotResolver.capture(thread.modelRef());
+        String configurationFingerprint = TurnConfigurationFingerprint.calculate(
+                modelSnapshot,
                 thread.workspaceRef(),
                 config.maxSteps(),
                 config.maxOutputTokens(),
-                config.parallelToolCalls(),
-                configurationFingerprint,
-                "pending",
-                command.userMessage()
+                config.parallelToolCalls()
         );
-        String initialWorkspaceRevision = worldStateProvider
-                .capture(provisional)
-                .workspaceRevision();
+        // Task 创建只冻结 Turn 级执行配置。动态世界状态必须等到实际 Step 开始后捕获，
+        // 否则这里的预捕获既不会被模型使用，又会让 Task 创建与首个 Step 观察到不同修订。
         AgentTask task = AgentTask.regular(
                 command.taskId(),
                 thread.id(),
                 command.turnId(),
-                thread.modelRef(),
+                modelSnapshot,
                 config.maxSteps(),
                 config.maxOutputTokens(),
                 config.parallelToolCalls(),
                 configurationFingerprint,
-                initialWorkspaceRevision,
                 now
         ).withStatus(TaskStatus.QUEUED, now);
-        stateStore.insertTask(task);
-        stateStore.appendTranscript(
-                UUID.randomUUID(),
-                thread.id(),
-                command.turnId(),
-                task.id(),
-                null,
-                TranscriptEntryType.USER,
-                null,
-                null,
-                null,
+        // Active Turn 槽位、Turn、Task 和排队事件必须一起提交。首条 USER 历史延迟到
+        // 第一个模型步骤：Codex 会先记录初始世界状态，再记录新用户输入，随后才采样。
+        // 当前 JVM 的 Submission Loop 只负责有序分发，跨 JVM 唯一性由存储层锁定
+        // Thread 并写入 active_task_id 来裁决。
+        return stateStore.createActiveTask(new ActiveTaskCreation(
+                task,
                 command.userMessage(),
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.USER_MESSAGE,
+                        EventPayloads.text("messageId", command.turnId().toString()), now
+                ),
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TASK_QUEUED,
+                        EventPayloads.task(task.id(), TaskStatus.QUEUED.name(), task.attempt()), now
+                ),
                 now
-        );
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                thread.id(),
-                command.turnId(),
-                task.id(),
-                null,
-                AgentItemType.USER_MESSAGE,
-                EventPayloads.text("messageId", command.turnId().toString()),
-                now
-        );
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                thread.id(),
-                command.turnId(),
-                task.id(),
-                null,
-                AgentItemType.TASK_QUEUED,
-                EventPayloads.task(task.id(), TaskStatus.QUEUED.name(), task.attempt()),
-                now
-        );
-        return task;
+        ));
     }
 
     /**
@@ -302,23 +259,10 @@ public final class AgentRuntime implements AutoCloseable {
      *
      * <p>恢复任务时可以用该指纹识别配置漂移，防止在不同预算或模型下无提示续跑。</p>
      *
-     * @param modelRef 模型引用
+     * @param modelInfo 当前 Turn 冻结使用的模型协议与能力信息
      * @param workspaceRef 工作区引用
      * @return SHA-256 配置指纹
      */
-    private String configurationFingerprint(ModelRef modelRef, WorkspaceRef workspaceRef) {
-        return Hashing.sha256(String.join(
-                "\n",
-                modelRef.providerId(),
-                modelRef.modelId(),
-                workspaceRef.workspaceId(),
-                workspaceRef.workingDirectory(),
-                Integer.toString(config.maxSteps()),
-                Integer.toString(config.maxOutputTokens()),
-                Boolean.toString(config.parallelToolCalls())
-        ));
-    }
-
     /**
      * 拒绝在 Runtime 关闭后继续接受新操作。
      */

@@ -3,6 +3,9 @@ package dev.infinityagent.model.fake;
 
 import dev.infinityagent.model.fake.gateway.DeterministicModelGateway;
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.model.info.ModelCapabilities;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.domain.cancellation.CancellationSignal;
 import dev.infinityagent.model.message.ModelMessage;
 import dev.infinityagent.model.request.ModelRequest;
@@ -47,6 +50,11 @@ class DeterministicModelGatewayTest {
     }
 
     private static ModelRequest request(List<ModelMessage> messages) {
+        ModelRef modelRef = new ModelRef("fake", "deterministic-v1");
+        ModelInfo modelInfo = new ModelInfo(
+                modelRef, ModelProtocol.FAKE, ModelCapabilities.compatibleDefault(),
+                "测试基础指令", "default-v1", "default-route-v1"
+        );
         return new ModelRequest(
                 UUID.randomUUID(),
                 UUID.randomUUID(),
@@ -54,11 +62,13 @@ class DeterministicModelGatewayTest {
                 UUID.randomUUID(),
                 1,
                 1,
+                1,
                 "a".repeat(64),
-                new ModelRef("fake", "deterministic-v1"),
+                modelRef,
+                modelInfo,
+                modelInfo.baseInstructions(),
                 messages,
                 List.of(new ModelToolDefinition("echo", "echo", "{}")),
-                true,
                 1024
         );
     }

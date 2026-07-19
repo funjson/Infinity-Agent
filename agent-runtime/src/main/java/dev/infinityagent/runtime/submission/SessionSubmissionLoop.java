@@ -7,10 +7,16 @@ import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.scheduler.ActiveTaskHandle;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
+import dev.infinityagent.runtime.store.ActiveTaskConflictException;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.TaskFinalization;
+import dev.infinityagent.runtime.store.TaskInterruptionOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionRequest;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.task.TaskStatus;
+import dev.infinityagent.domain.thread.ThreadStatus;
 import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.domain.task.QueuedInput;
 
@@ -28,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
- * 串行化同一 Thread 的用户输入、中断和 Steer 操作。
+ * 串行化当前 JVM 内同一 Thread 的用户输入、中断和 Steer，并处理跨 JVM Active Turn 裁决。
  */
 public final class SessionSubmissionLoop implements AutoCloseable {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(SessionSubmissionLoop.class);
@@ -181,7 +187,18 @@ public final class SessionSubmissionLoop implements AutoCloseable {
 
             // 任务和 Turn 必须先持久化，再进入有界调度器，确保后续 Lease、事件和
             // 错误都能关联稳定标识；准入失败会由 cancelRejectedAllocation 收口。
-            AgentTask task = taskFactory.apply(operation.command);
+            AgentTask task;
+            try {
+                task = taskFactory.apply(operation.command);
+            } catch (ActiveTaskConflictException conflict) {
+                // 两个 JVM 可能同时在首次读取时看不到 Active Turn。数据库行锁只允许
+                // 一个 START 胜出；失败方仅针对这个显式裁决重读一次活动任务并尝试
+                // 一次 Steer。其他持久化异常不会进入该分支，避免误吞真实故障。
+                if (resolveConcurrentStartAsSteer(operation, submissionId, conflict)) {
+                    return;
+                }
+                throw conflict;
+            }
             allocatedTask = task;
             TaskHandle handle = scheduler.submit(task.id());
             operation.reply.complete(new SubmissionReceipt(
@@ -194,7 +211,20 @@ public final class SessionSubmissionLoop implements AutoCloseable {
             ));
         } catch (RuntimeException failure) {
             if (allocatedTask != null) {
-                cancelRejectedAllocation(allocatedTask, failure);
+                try {
+                    cancelRejectedAllocation(allocatedTask, failure);
+                } catch (RuntimeException finalizationFailure) {
+                    // 提交回执不能因为补偿事务再次失败而永久挂起。原始准入异常仍是
+                    // 调用方需要观察的主失败，持久化补偿失败作为 suppressed 交给恢复扫描。
+                    failure.addSuppressed(finalizationFailure);
+                    LOGGER.error(
+                            "infinity.agent.task.admission_finalization_failed",
+                            allocatedTask.threadId(),
+                            allocatedTask.turnId(),
+                            allocatedTask.id(),
+                            finalizationFailure
+                    );
+                }
             }
             operation.reply.completeExceptionally(failure);
         }
@@ -216,6 +246,58 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                         task.turnId(),
                         TaskHandle.detached(task.id())
                 ));
+    }
+
+    /**
+     * 把跨 JVM Active Turn 竞争失败的 fresh input 尝试转换为一次 Steer。
+     *
+     * <p>该方法只重读一次活动任务，也只调用一次
+     * {@link AgentStateStore#tryEnqueueInputForActiveTask}。若胜出任务已经结束或再次发生
+     * 状态竞争，则保留原 {@link ActiveTaskConflictException} 失败；不能循环重试并把输入
+     * 投递到语义上不同的后续 Turn。</p>
+     *
+     * @param operation 当前提交操作
+     * @param submissionId 稳定提交标识
+     * @param conflict Store 返回的活动槽位竞争裁决
+     * @return 输入已成功投递给当前活动任务时返回 {@code true}
+     */
+    private boolean resolveConcurrentStartAsSteer(
+            SubmitOperation operation,
+            UUID submissionId,
+            ActiveTaskConflictException conflict
+    ) {
+        Optional<ActiveTaskHandle> active = activeTaskForThread();
+        if (active.isEmpty()) {
+            LOGGER.warn(
+                    "infinity.agent.input.start_conflict_unresolved",
+                    threadId,
+                    null,
+                    conflict.activeTaskId(),
+                    "submissionId=" + submissionId + " reason=ACTIVE_TASK_NOT_FOUND"
+            );
+            return false;
+        }
+
+        ActiveTaskHandle target = active.orElseThrow();
+        if (!tryCompleteSteer(operation, submissionId, target)) {
+            LOGGER.warn(
+                    "infinity.agent.input.start_conflict_unresolved",
+                    threadId,
+                    target.turnId(),
+                    target.taskId(),
+                    "submissionId=" + submissionId + " reason=ACTIVE_TASK_CHANGED"
+            );
+            return false;
+        }
+        LOGGER.info(
+                "infinity.agent.input.start_conflict_resolved",
+                threadId,
+                target.turnId(),
+                target.taskId(),
+                "submissionId=" + submissionId
+                        + " winningTaskId=" + conflict.activeTaskId()
+        );
+        return true;
     }
 
     /**
@@ -264,35 +346,31 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     private void cancelRejectedAllocation(AgentTask task, RuntimeException failure) {
         var now = clock.instant();
-        boolean cancelled = stateStore.compareAndSetTaskStatus(
-                task.id(),
+        stateStore.finalizeTask(new TaskFinalization(
+                task.id(), task.attempt(),
                 java.util.Set.of(TaskStatus.CREATED, TaskStatus.QUEUED),
-                TaskStatus.CANCELLED,
-                now
-        );
-        if (!cancelled) {
-            return;
-        }
-        stateStore.updateTurnStatus(task.turnId(), TurnStatus.CANCELLED, now);
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                task.threadId(),
-                task.turnId(),
-                task.id(),
+                TaskStatus.CANCELLED, TurnStatus.CANCELLED, ThreadStatus.IDLE,
                 null,
-                AgentItemType.TASK_REJECTED,
-                EventPayloads.error(
-                        "TASK_ADMISSION_REJECTED",
-                        failure instanceof RejectedExecutionException
-                                ? "Runtime admission capacity is exhausted"
-                                : "Runtime task admission failed"
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TASK_REJECTED,
+                        EventPayloads.error(
+                                "TASK_ADMISSION_REJECTED",
+                                failure instanceof RejectedExecutionException
+                                        ? "Runtime admission capacity is exhausted"
+                                        : "Runtime task admission failed"
+                        ),
+                        now
                 ),
+                false,
                 now
-        );
+        ));
     }
 
     /**
-     * 处理中断操作；优先通知本地 Lease Owner，否则写入跨节点中断状态。
+     * 处理中断操作；优先通知本地 Lease Owner，否则原子提交跨节点中断状态与审计事实。
+     *
+     * <p>Store 以 task attempt 裁决首次请求和幂等重复请求，Submission Loop 不再自行拆分
+     * 状态 CAS 与 Item 追加，避免进程退出后留下不可解释的半完成取消。</p>
      */
     private void processInterrupt(InterruptOperation operation) {
         try {
@@ -307,33 +385,23 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 return;
             }
             var now = clock.instant();
-            boolean requested = active.status() == TaskStatus.INTERRUPTING
-                    || stateStore.compareAndSetTaskStatus(
+            TaskInterruptionOutcome outcome = stateStore.requestTaskInterruption(
+                    new TaskInterruptionRequest(
                             active.id(),
-                            java.util.Set.of(
-                                    TaskStatus.CREATED,
-                                    TaskStatus.QUEUED,
-                                    TaskStatus.RUNNING,
-                                    TaskStatus.RECOVERING,
-                                    TaskStatus.WAITING_APPROVAL
-                            ),
-                            TaskStatus.INTERRUPTING,
-                            now
-                    );
-            if (requested) {
-                stateStore.appendItem(
-                        UUID.randomUUID(),
-                        active.threadId(),
-                        active.turnId(),
-                        active.id(),
-                        null,
-                        AgentItemType.TASK_CANCELLATION_REQUESTED,
-                        EventPayloads.cancellationRequested(
-                                operation.reason,
-                                "REMOTE_CONTROL_PLANE"
-                        ),
-                        now
-                );
+                            active.attempt(),
+                            new ItemWrite(
+                                    UUID.randomUUID(),
+                                    AgentItemType.TASK_CANCELLATION_REQUESTED,
+                                    EventPayloads.cancellationRequested(
+                                            operation.reason,
+                                            "SUBMISSION_LOOP"
+                                    ),
+                                    now
+                            )
+                    )
+            );
+            boolean requested = outcome != TaskInterruptionOutcome.LOST_RACE;
+            if (outcome == TaskInterruptionOutcome.REQUESTED) {
                 LOGGER.warn(
                         "infinity.agent.task.remote_cancellation_requested",
                         active.threadId(),

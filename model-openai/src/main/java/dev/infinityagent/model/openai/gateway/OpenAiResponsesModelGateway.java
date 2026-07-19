@@ -7,15 +7,21 @@ import com.openai.models.responses.FunctionTool;
 import com.openai.models.responses.Response;
 import com.openai.models.responses.ResponseCreateParams;
 import com.openai.models.responses.ResponseFunctionToolCall;
+import com.openai.models.responses.ResponseIncludable;
 import com.openai.models.responses.ResponseInputItem;
 import com.openai.models.responses.ResponseOutputItem;
+import com.openai.models.responses.ResponseReasoningItem;
 import com.openai.models.responses.ResponseStatus;
+import dev.infinityagent.domain.cancellation.CancellationRequestedException;
 import dev.infinityagent.domain.cancellation.CancellationSignal;
 import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.exception.ModelErrorKind;
+import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.model.message.AssistantTextMessage;
 import dev.infinityagent.model.message.AssistantToolCallMessage;
 import dev.infinityagent.model.message.DeveloperModelMessage;
 import dev.infinityagent.model.message.ModelMessage;
+import dev.infinityagent.model.message.ProviderStateMessage;
 import dev.infinityagent.model.message.ToolResultMessage;
 import dev.infinityagent.model.message.UserModelMessage;
 import dev.infinityagent.model.openai.client.OpenAiClientFactory;
@@ -23,6 +29,7 @@ import dev.infinityagent.model.openai.config.OpenAiProviderConfig;
 import dev.infinityagent.model.openai.error.OpenAiErrorMapper;
 import dev.infinityagent.model.openai.mapping.OpenAiJsonCodec;
 import dev.infinityagent.model.output.ModelOutput;
+import dev.infinityagent.model.output.ModelProviderStateOutput;
 import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.output.ModelStopReason;
 import dev.infinityagent.model.output.ModelTextOutput;
@@ -38,8 +45,13 @@ import java.util.Objects;
 
 /**
  * 使用官方 OpenAI Java SDK 调用 Responses API。
+ *
+ * <p>该实现保留 Responses reasoning item 的有序不透明状态，与 Codex 对
+ * {@code ResponseItem::Reasoning} 的保真历史语义一致。</p>
  */
 public final class OpenAiResponsesModelGateway implements ModelGateway {
+    private static final String REASONING_STATE = "responses.reasoning";
+
     private final OpenAiProviderConfig config;
     private final OpenAiClientFactory clientFactory;
     private final OpenAiJsonCodec jsonCodec;
@@ -47,9 +59,9 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
     /**
      * 创建 Responses API 模型网关。
      *
-     * @param config 供应商配置
+     * @param config 供应商连接配置
      * @param clientFactory SDK 客户端工厂
-     * @param jsonCodec 工具参数结构转换器
+     * @param jsonCodec JSON 转换器
      */
     public OpenAiResponsesModelGateway(
             OpenAiProviderConfig config,
@@ -65,72 +77,85 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
     }
 
     /**
-     * 把 Runtime 模型请求转换为 Responses API 调用，并标准化返回文本和工具调用。
+     * 调用 Responses API，并转换为 Runtime 标准输出。
      *
      * @param request Provider 无关模型请求
      * @param cancellationSignal 协作式取消信号
-     * @return 标准化模型步骤
+     * @return 标准模型步骤
      */
     @Override
     public ModelStep generate(ModelRequest request, CancellationSignal cancellationSignal) {
         Objects.requireNonNull(request, "request 不能为空");
         Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
-        requireProvider(request);
+        requireCompatibleRequest(request);
         cancellationSignal.throwIfCancellationRequested();
-
         try {
             OpenAIClient client = clientFactory.getOrCreate(config);
             Response response = client.responses().create(buildParams(request));
             cancellationSignal.throwIfCancellationRequested();
-            return toModelStep(response);
+            return toModelStep(request, response);
+        } catch (CancellationRequestedException cancellation) {
+            // 取消属于 Runtime 控制流，不能映射成可重试传输错误。
+            throw cancellation;
+        } catch (ModelException normalized) {
+            // 协议适配器已经分类的错误必须保留，避免再次映射丢失失败语义。
+            throw normalized;
         } catch (RuntimeException failure) {
             throw OpenAiErrorMapper.map(failure);
         }
     }
 
     /**
-     * 构建包含完整会话历史、工具目录和输出预算的 Responses 请求。
+     * 构建包含完整历史、模型能力和输出预算的 Responses 请求。
      */
     private ResponseCreateParams buildParams(ModelRequest request) {
         ResponseCreateParams.Builder builder = ResponseCreateParams.builder()
                 .model(ChatModel.of(request.modelRef().modelId()))
-                .input(ResponseCreateParams.Input.ofResponse(toInputItems(request.messages())))
-                .parallelToolCalls(request.parallelToolCalls())
+                .instructions(request.baseInstructions())
+                .input(ResponseCreateParams.Input.ofResponse(toInputItems(request.messages(), request)))
+                .parallelToolCalls(request.modelInfo().capabilities().parallelToolCalls())
                 .maxOutputTokens((long) request.maxOutputTokens());
-
+        if (request.modelInfo().capabilities().reasoningStateReplay()) {
+            // 与 Codex 请求 include=reasoning.encrypted_content 对齐，确保工具循环可回放推理状态。
+            builder.addInclude(ResponseIncludable.REASONING_ENCRYPTED_CONTENT);
+        }
         for (ModelToolDefinition tool : request.tools()) {
-            builder.addTool(toFunctionTool(tool));
+            builder.addTool(toFunctionTool(tool, request));
         }
         return builder.build();
     }
 
     /**
-     * 把 Provider 无关工具定义转换为 Responses Function Tool。
+     * 转换 Function Tool，并从具体模型能力决定 strict。
      */
-    private FunctionTool toFunctionTool(ModelToolDefinition tool) {
+    private FunctionTool toFunctionTool(ModelToolDefinition tool, ModelRequest request) {
         return FunctionTool.builder()
                 .name(tool.name())
                 .description(tool.description())
                 .parameters(jsonCodec.toResponsesParameters(tool.inputSchemaJson()))
-                .strict(config.strictToolSchema())
+                .strict(request.modelInfo().capabilities().strictToolSchema())
                 .build();
     }
 
     /**
-     * 按原始顺序转换模型历史，确保工具调用与工具结果的调用标识保持一致。
+     * 按 Transcript 原始顺序转换模型历史。
      */
-    private List<ResponseInputItem> toInputItems(List<ModelMessage> messages) {
+    private List<ResponseInputItem> toInputItems(List<ModelMessage> messages, ModelRequest request) {
         List<ResponseInputItem> inputs = new ArrayList<>(messages.size());
         for (ModelMessage message : messages) {
-            inputs.add(toInputItem(message));
+            if (message instanceof ProviderStateMessage providerState && !providerState.replayable()) {
+                // 不可回放状态只用于审计，不能因为它存在就阻断后续正常模型请求。
+                continue;
+            }
+            inputs.add(toInputItem(message, request));
         }
         return inputs;
     }
 
     /**
-     * 转换一条 Provider 无关模型消息为 Responses 输入项。
+     * 转换一条模型消息，包括 Responses reasoning item 的原样回放。
      */
-    private ResponseInputItem toInputItem(ModelMessage message) {
+    private ResponseInputItem toInputItem(ModelMessage message, ModelRequest request) {
         if (message instanceof DeveloperModelMessage developer) {
             return textMessage(developer.content(), EasyInputMessage.Role.DEVELOPER);
         }
@@ -141,45 +166,115 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
             return textMessage(assistant.content(), EasyInputMessage.Role.ASSISTANT);
         }
         if (message instanceof AssistantToolCallMessage toolCall) {
-            return ResponseInputItem.ofFunctionCall(
-                    ResponseFunctionToolCall.builder()
-                            .callId(toolCall.callId())
-                            .name(toolCall.toolName())
-                            .arguments(toolCall.argumentsJson())
-                            .build()
-            );
+            return ResponseInputItem.ofFunctionCall(ResponseFunctionToolCall.builder()
+                    .callId(toolCall.callId())
+                    .name(toolCall.toolName())
+                    .arguments(toolCall.argumentsJson())
+                    .build());
         }
         if (message instanceof ToolResultMessage toolResult) {
-            return ResponseInputItem.ofFunctionCallOutput(
-                    ResponseInputItem.FunctionCallOutput.builder()
-                            .callId(toolResult.callId())
-                            .output(toolResult.output())
-                            .build()
-            );
+            return ResponseInputItem.ofFunctionCallOutput(ResponseInputItem.FunctionCallOutput.builder()
+                    .callId(toolResult.callId())
+                    .output(toolResult.output())
+                    .build());
         }
-        throw new IllegalArgumentException("不支持的 Responses 消息类型：" + message.getClass().getName());
+        if (message instanceof ProviderStateMessage providerState) {
+            if (!config.providerId().equals(providerState.providerId())
+                    || providerState.protocol() != ModelProtocol.OPENAI_RESPONSES
+                    || !REASONING_STATE.equals(providerState.stateType())) {
+                throw new ModelException(ModelErrorKind.INVALID_REQUEST, "供应商状态与当前 Responses 请求不匹配");
+            }
+            if (!request.modelInfo().capabilities().reasoningStateReplay()) {
+                throw new ModelException(ModelErrorKind.UNSUPPORTED_CAPABILITY, "当前模型未启用推理状态回放");
+            }
+            ResponseReasoningItem reasoning = jsonCodec.readSdkValue(
+                    providerState.rawPayload(),
+                    ResponseReasoningItem.class
+            );
+            return ResponseInputItem.ofReasoning(reasoning);
+        }
+        throw new IllegalArgumentException("不支持的 Responses 消息类型：" + message.getClass());
     }
 
     /**
      * 创建带指定角色的文本输入项。
      */
     private static ResponseInputItem textMessage(String content, EasyInputMessage.Role role) {
-        return ResponseInputItem.ofEasyInputMessage(
-                EasyInputMessage.builder()
-                        .content(content)
-                        .role(role)
-                        .build()
-        );
+        return ResponseInputItem.ofEasyInputMessage(EasyInputMessage.builder()
+                .content(content)
+                .role(role)
+                .build());
     }
 
     /**
-     * 把 Responses 输出数组转换为 Runtime 文本和工具调用，并保留供应商原始顺序。
+     * 先判断响应终态，再决定是否允许工具调用进入 Runtime。
      */
-    private ModelStep toModelStep(Response response) {
+    private ModelStep toModelStep(ModelRequest request, Response response) {
+        ResponseStatus status = response.status().orElseThrow(
+                () -> new ModelException(ModelErrorKind.FATAL, "Responses 响应缺少 status")
+        );
+        if (status.equals(ResponseStatus.FAILED)) {
+            // 供应商失败响应仍可能带有已经完成的可审计输出。把停止原因交给 Runtime
+            // 做原子失败收口；Function Call 无论参数看似完整与否都不进入该结果。
+            return new ModelStep(
+                    completedNonToolOutputs(request, response),
+                    ModelStopReason.FAILED,
+                    usage(response)
+            );
+        }
+        if (status.equals(ResponseStatus.CANCELLED)
+                || status.equals(ResponseStatus.IN_PROGRESS)
+                || status.equals(ResponseStatus.QUEUED)) {
+            throw new ModelException(ModelErrorKind.FATAL, "Responses 返回不可执行状态：" + status.asString());
+        }
+        if (containsRefusal(response)) {
+            throw new ModelException(ModelErrorKind.FATAL, "模型拒绝当前请求");
+        }
+        if (status.equals(ResponseStatus.INCOMPLETE)) {
+            Response.IncompleteDetails.Reason reason = response.incompleteDetails()
+                    .flatMap(Response.IncompleteDetails::reason)
+                    .orElseThrow(() -> new ModelException(
+                            ModelErrorKind.FATAL,
+                            "Responses incomplete 响应缺少 reason"
+                    ));
+            if (reason.equals(Response.IncompleteDetails.Reason.CONTENT_FILTER)) {
+                // 内容策略终止不能伪装成可向用户展示的长度截断；与 Chat 的
+                // content_filter 分支一致，在任何文本或工具进入 Runtime 前拒绝。
+                throw new ModelException(ModelErrorKind.FATAL, "Responses 输出被内容策略截断");
+            }
+            if (!reason.equals(Response.IncompleteDetails.Reason.MAX_OUTPUT_TOKENS)) {
+                throw new ModelException(
+                        ModelErrorKind.FATAL,
+                        "不支持的 Responses incomplete reason：" + reason.asString()
+                );
+            }
+            // 只有 max_output_tokens 才属于输出预算耗尽。此时工具参数可能不完整，
+            // 只保留文本和明确完成的推理状态供审计，禁止把 Function Call 交给 Runtime。
+            return new ModelStep(
+                    completedNonToolOutputs(request, response),
+                    ModelStopReason.MAX_OUTPUT,
+                    usage(response)
+            );
+        }
+        if (!status.equals(ResponseStatus.COMPLETED)) {
+            throw new ModelException(ModelErrorKind.FATAL, "未知 Responses 状态：" + status.asString());
+        }
+
         List<ModelOutput> outputs = new ArrayList<>();
-        boolean hasToolCalls = false;
+        int functionCalls = 0;
         for (ResponseOutputItem item : response.output()) {
-            if (item.isMessage()) {
+            if (item.isReasoning()) {
+                boolean replayable = request.modelInfo().capabilities().reasoningStateReplay();
+                outputs.add(new ModelProviderStateOutput(
+                        config.providerId(),
+                        ModelProtocol.OPENAI_RESPONSES,
+                        REASONING_STATE,
+                        jsonCodec.writeJsonValue(item._json().orElseThrow(
+                                () -> new ModelException(ModelErrorKind.FATAL, "reasoning item 缺少原始 JSON")
+                        )),
+                        replayable
+                ));
+            } else if (item.isMessage()) {
                 item.asMessage().content().stream()
                         .flatMap(content -> content.outputText().stream())
                         .map(outputText -> new ModelTextOutput(outputText.text()))
@@ -191,41 +286,82 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
                         toolCall.name(),
                         toolCall.arguments()
                 ));
-                hasToolCalls = true;
+                functionCalls++;
             }
         }
+        return new ModelStep(
+                outputs,
+                functionCalls > 0 ? ModelStopReason.TOOL_CALLS : ModelStopReason.FINAL,
+                usage(response)
+        );
+    }
 
-        ModelStopReason stopReason = stopReason(response, hasToolCalls);
-        ModelUsage usage = response.usage()
+    /**
+     * 判断输出中是否包含拒绝项。
+     */
+    private static boolean containsRefusal(Response response) {
+        return response.output().stream()
+                .filter(ResponseOutputItem::isMessage)
+                .flatMap(item -> item.asMessage().content().stream())
+                .anyMatch(content -> content.isRefusal());
+    }
+
+    /**
+     * 提取已完成文本，不携带截断工具参数或推理状态。
+     */
+    private List<ModelOutput> completedNonToolOutputs(ModelRequest request, Response response) {
+        List<ModelOutput> outputs = new ArrayList<>();
+        for (ResponseOutputItem item : response.output()) {
+            if (item.isMessage()) {
+                item.asMessage().content().stream()
+                        .flatMap(content -> content.outputText().stream())
+                        .map(outputText -> new ModelTextOutput(outputText.text()))
+                        .forEach(outputs::add);
+            } else if (item.isReasoning()
+                    && item.asReasoning().status()
+                            .filter(com.openai.models.responses.ResponseReasoningItem.Status.COMPLETED::equals)
+                            .isPresent()) {
+                // 只有供应商明确标记完成的推理 Item 才可回放；不完整状态可能缺字段，
+                // 保存它会让下一次请求携带无法验证的 Provider 私有片段。
+                boolean replayable = request.modelInfo().capabilities().reasoningStateReplay();
+                outputs.add(new ModelProviderStateOutput(
+                        config.providerId(),
+                        ModelProtocol.OPENAI_RESPONSES,
+                        REASONING_STATE,
+                        jsonCodec.writeJsonValue(item._json().orElseThrow(
+                                () -> new ModelException(
+                                        ModelErrorKind.FATAL,
+                                        "已完成 reasoning item 缺少原始 JSON"
+                                )
+                        )),
+                        replayable
+                ));
+            }
+        }
+        return List.copyOf(outputs);
+    }
+
+    /**
+     * 提取 Responses Token 用量。
+     */
+    private static ModelUsage usage(Response response) {
+        return response.usage()
                 .map(value -> new ModelUsage(value.inputTokens(), value.outputTokens()))
                 .orElseGet(ModelUsage::unknown);
-        return new ModelStep(outputs, stopReason, usage);
     }
 
     /**
-     * 根据工具调用和 Responses 状态确定 Runtime 停止原因。
+     * 校验请求归属、线协议以及模型工具能力。
      */
-    private static ModelStopReason stopReason(Response response, boolean hasToolCalls) {
-        if (hasToolCalls) {
-            return ModelStopReason.TOOL_CALLS;
-        }
-        return response.status()
-                .map(status -> status.equals(ResponseStatus.INCOMPLETE)
-                        ? ModelStopReason.MAX_OUTPUT
-                        : status.equals(ResponseStatus.FAILED)
-                                ? ModelStopReason.FAILED
-                                : ModelStopReason.FINAL)
-                .orElse(ModelStopReason.FINAL);
-    }
-
-    /**
-     * 阻止路由错误把其他供应商请求发送到当前客户端。
-     */
-    private void requireProvider(ModelRequest request) {
+    private void requireCompatibleRequest(ModelRequest request) {
         if (!config.providerId().equals(request.modelRef().providerId())) {
-            throw new IllegalArgumentException(
-                    "模型请求供应商与 Responses 网关不匹配：" + request.modelRef().providerId()
-            );
+            throw new IllegalArgumentException("模型请求供应商与 Responses 网关不匹配：" + request.modelRef().providerId());
+        }
+        if (request.modelInfo().protocol() != ModelProtocol.OPENAI_RESPONSES) {
+            throw new IllegalArgumentException("ModelInfo 线协议与 Responses 网关不匹配");
+        }
+        if (!request.tools().isEmpty() && !request.modelInfo().capabilities().functionTools()) {
+            throw new ModelException(ModelErrorKind.UNSUPPORTED_CAPABILITY, "当前模型不支持函数工具调用");
         }
     }
 }

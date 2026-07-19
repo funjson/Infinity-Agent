@@ -1,5 +1,7 @@
 # Infinity Agent 阶段四交付清单
 
+> 本文件记录阶段四原始交付范围。原“离线确定性验收”数字不等同于真实 Maven、MySQL 或并发故障验收；当前工程门禁以 `docs/S4-1-BUILD-ACCEPTANCE.md` 为准。
+
 ## 1. 版本
 
 ```text
@@ -27,7 +29,7 @@ tools-repository/
 - Git status、diff、log 和工作区版本；
 - 稳定世界状态 Section、首步全量注入和后续差异注入；
 - Step 世界状态快照持久化与恢复；
-- MySQL V3、V4 Migration；
+- MySQL V3、V4 Context Migration，以及 S4.1 新增的 V5 至 V9 Runtime durability、Provider State、模型快照、可信基础指令与重复字段清理；
 - 六个代码仓库只读 Agent Tool；
 - Spring Boot 工作区配置和 HTTP Thread 绑定。
 
@@ -47,20 +49,24 @@ tools-repository/
 ## 5. 验收命令
 
 ```bash
-./scripts/verify-s4.sh
-./mvnw clean verify
-RUN_MYSQL_TESTS=true ./mvnw -pl store-mysql -am verify
+bash scripts/verify-s4.sh
+RUN_MYSQL_TESTS=true ./mvnw -B -ntp -pl store-mysql -am verify
 ```
 
-## 6. 离线确定性验收
+## 6. 历史离线场景数量
 
 ```text
 Runtime/Harness：27 项
 Context Harness：5 项
 Workspace/Repository：24 项
+Workspace 安全回归：10 项（其中 literal pathspec 文件名用例在 Windows 条件跳过）
 Repository Tool Contract：6 项
 MySQL Context Migration Contract：1 项
 ```
+
+上述数字只描述原始场景入口包含的检查数量。S4.1 已将场景入口接入 JUnit/Surefire，并为
+V5 至 V9 迁移与事务路径补充 Testcontainers 集成场景；本轮最终变更后按用户要求没有重新运行。
+只有真实 Maven 生命周期及明确启用的 MySQL 集成测试成功后，才能分别记录为通过。
 
 
 ## 7. 交付边界说明

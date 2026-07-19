@@ -9,9 +9,10 @@ Agent Runtime
     ↓ ModelGateway
 RoutingModelGateway
     ├── Responses API
-    ├── Chat Completions API
-    └── Fake Model
+    └── Chat Completions API
 ```
+
+`model-fake` 只作为测试夹具参与 Maven 验收，不进入生产控制面的模型路由。
 
 ## 2. 完成范围
 
@@ -22,7 +23,9 @@ RoutingModelGateway
 - 支持文本、Function Tool Call、Tool Result 回传和 Token Usage；
 - 支持 OpenAI、DeepSeek、GLM、Kimi 与 vLLM 的外部化配置；
 - SDK 自动重试关闭，错误统一交给 Runtime 分类和重试；
-- Fake Model 默认保留，未配置 API Key 时控制面仍可启动。
+- Responses reasoning item 可按原始顺序持久化并回放；
+- Chat `reasoning_content` 只有在供应商 Profile 明确开启时才回放；
+- 生产控制面只注册显式启用且登记了具体模型的真实供应商；没有有效模型路由时启动失败。
 
 ## 3. 验收标准
 
@@ -42,14 +45,17 @@ RoutingModelGateway
 | S3-12 | 401/403 | 转换为不可重试认证异常 |
 | S3-13 | SDK 重试 | 客户端 `maxRetries` 固定为零 |
 | S3-14 | 凭证保护 | 配置文本、日志和异常不包含 API Key |
-| S3-15 | 无真实供应商环境 | Fake Model 可继续启动和验收 |
+| S3-15 | 无真实供应商环境 | 单元测试使用 Fake Model；生产控制面不自动降级到 Fake |
+| S3-16 | Responses reasoning 状态 | 按供应商 Output Item 原始顺序持久化和回放 |
+| S3-17 | Chat reasoning 状态 | 仅经显式 Profile 开启后回放 `reasoning_content` |
+| S3-18 | 真实线协议契约 | 本机回环 HTTP 服务经官方 SDK 完成两种协议的工具调用往返 |
 
 ## 4. 测试 Case
 
 - `OpenAiProviderConfigTest`：凭证脱敏和协议校验；
 - `RoutingModelGatewayTest`：供应商路由和未知供应商；
 - `OpenAiJsonCodecTest`：同一工具结构转换为两类 SDK 参数；
-- 原有 Runtime/Harness 25 项回归测试；
+- Runtime/Harness JUnit 与场景回归测试；
 - 控制面 Spring Boot ApplicationContext 测试；
 - MySQL Store 集成测试。
 
@@ -58,7 +64,6 @@ RoutingModelGateway
 阶段三当前是同步协议适配基线，不把以下能力冒充为已完成：
 
 - SSE 流式文本与工具参数增量；
-- DeepSeek `reasoning_content` 等供应商私有思考字段回放；
 - Responses 托管 Web Search、File Search、Computer Use；
 - 模型能力在线探测；
 - 代码仓库读取和 Docker Sandbox。

@@ -13,6 +13,10 @@
     <description>提供安全工作区、项目指令发现、文件检索、Git只读访问和上下文快照。</description>
     <dependencies>
         <dependency>
+            <groupId>com.google.re2j</groupId>
+            <artifactId>re2j</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>

@@ -52,10 +52,10 @@ workspace-core
 | 类 | 职责 |
 |---|---|
 | `ListFilesTool` | 有界列出目录中的文件、目录和符号链接条目。 |
-| `ReadFileTool` | 按行读取 UTF-8 文本，返回稳定行号和截断提示。 |
-| `SearchTextTool` | 有界搜索普通文本或正则表达式，返回文件路径和行号。 |
+| `ReadFileTool` | 按行读取 UTF-8 文本，使用独立扫描预算定位大文件后部并返回稳定行号。 |
+| `SearchTextTool` | 有界搜索普通文本或 RE2 线性时间正则表达式，返回文件路径和行号。 |
 | `GitStatusTool` | 返回分支、头提交和工作区文件状态。 |
-| `GitDiffTool` | 返回工作树或暂存区的统一差异，可限制安全相对路径。 |
+| `GitDiffTool` | 先逐路径过滤敏感变化，再返回工作树或暂存区的统一差异。 |
 | `GitLogTool` | 返回最近提交历史，可限制安全相对路径。 |
 
 ## 4. 错误语义
@@ -78,3 +78,6 @@ IllegalArgumentException → INVALID_ARGUMENTS
 - 不接受任意 Shell 字符串；
 - 不扩大 `WorkspaceLimits`；
 - 使用中文 Javadoc 解释关键安全分支。
+
+正则模式采用 RE2 语法，不支持反向引用和环视。Git path 参数始终按 literal pathspec
+解释；未提供 path 时也不会绕过敏感文件策略直接返回整仓库原始 Diff。

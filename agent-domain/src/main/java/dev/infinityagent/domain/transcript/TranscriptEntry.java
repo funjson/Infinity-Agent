@@ -18,6 +18,7 @@ public record TranscriptEntry(
         String callId,
         String toolName,
         Boolean success,
+        ProviderStateRef providerState,
         String content,
         Instant createdAt
 ) {
@@ -43,6 +44,33 @@ public record TranscriptEntry(
         if (type == TranscriptEntryType.TOOL_RESULT && success == null) {
             throw new IllegalArgumentException("tool result transcript entries require success");
         }
+        if (type == TranscriptEntryType.PROVIDER_STATE && providerState == null) {
+            throw new IllegalArgumentException("provider state transcript entries require metadata");
+        }
+        if (type != TranscriptEntryType.PROVIDER_STATE && providerState != null) {
+            throw new IllegalArgumentException("only provider state transcript entries may carry metadata");
+        }
+    }
+
+    /**
+     * 兼容不携带供应商状态的普通 Transcript 构造。
+     */
+    public TranscriptEntry(
+            long sequence,
+            UUID publicId,
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            UUID stepId,
+            TranscriptEntryType type,
+            String callId,
+            String toolName,
+            Boolean success,
+            String content,
+            Instant createdAt
+    ) {
+        this(sequence, publicId, threadId, turnId, taskId, stepId, type,
+                callId, toolName, success, null, content, createdAt);
     }
 
     /**

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <!--
+    集成测试只保留容器生命周期和失败诊断；Docker HTTP wire DEBUG 会输出完整容器
+    元数据并淹没事务断言。业务代码仍统一通过 InfinityLogger 写结构化事件。
+  -->
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%d{HH:mm:ss.SSS} %-5level %logger{48} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <logger name="org.testcontainers" level="INFO"/>
+  <logger name="com.github.dockerjava" level="WARN"/>
+  <logger name="org.flywaydb" level="INFO"/>
+
+  <root level="WARN">
+    <appender-ref ref="CONSOLE"/>
+  </root>
+</configuration>

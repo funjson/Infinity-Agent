@@ -29,11 +29,6 @@
         </dependency>
         <dependency>
             <groupId>dev.infinityagent</groupId>
-            <artifactId>model-fake</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>dev.infinityagent</groupId>
             <artifactId>model-openai</artifactId>
             <version>${project.version}</version>
         </dependency>

@@ -29,6 +29,8 @@ public class InfinityAgentRuntimeProperties {
     private Duration gracefulCancellationTimeout = Duration.ofMillis(100);
     @NotNull
     private Duration taskLeaseDuration = Duration.ofSeconds(30);
+    @NotNull
+    private Duration recoveryScanInterval = Duration.ofSeconds(10);
     @Min(1)
     private int maxConcurrentTasks = 8;
     @Min(1)
@@ -145,6 +147,18 @@ public class InfinityAgentRuntimeProperties {
      */
     public void setTaskLeaseDuration(Duration taskLeaseDuration) {
         this.taskLeaseDuration = taskLeaseDuration;
+    }
+    /**
+     * 获取控制面周期扫描失效任务租约的固定延迟。
+     */
+    public Duration getRecoveryScanInterval() {
+        return recoveryScanInterval;
+    }
+    /**
+     * 设置控制面周期扫描失效任务租约的固定延迟。
+     */
+    public void setRecoveryScanInterval(Duration recoveryScanInterval) {
+        this.recoveryScanInterval = recoveryScanInterval;
     }
     /**
      * 获取配置或状态字段 {@code MaxConcurrentTasks} 的当前值。

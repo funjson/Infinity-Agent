@@ -57,6 +57,49 @@ public final class OpenAiJsonCodec {
     }
 
     /**
+     * 把 SDK 的 JSON 值序列化为可持久化原文。
+     *
+     * @param value SDK JSON 值
+     * @return JSON 原文
+     */
+    public String writeJsonValue(JsonValue value) {
+        Objects.requireNonNull(value, "value 不能为空");
+        try {
+            return jsonMapper.writeValueAsString(value.convert(Object.class));
+        } catch (JacksonException invalidJson) {
+            throw new IllegalArgumentException("无法序列化供应商状态", invalidJson);
+        }
+    }
+
+    /**
+     * 把持久化 JSON 原文恢复为 SDK JSON 值。
+     *
+     * @param rawPayload JSON 原文
+     * @return SDK JSON 值
+     */
+    public JsonValue readJsonValue(String rawPayload) {
+        Objects.requireNonNull(rawPayload, "rawPayload 不能为空");
+        try {
+            Object value = jsonMapper.readValue(rawPayload, Object.class);
+            return JsonValue.from(value);
+        } catch (JacksonException invalidJson) {
+            throw new IllegalArgumentException("供应商状态不是合法 JSON", invalidJson);
+        }
+    }
+
+    /**
+     * 把持久化 JSON 原文恢复为指定 SDK 类型。
+     *
+     * @param rawPayload JSON 原文
+     * @param targetType SDK 目标类型
+     * @param <T> SDK 类型
+     * @return SDK 对象
+     */
+    public <T> T readSdkValue(String rawPayload, Class<T> targetType) {
+        return readJsonValue(rawPayload).convert(targetType);
+    }
+
+    /**
      * 解析并校验顶层必须为 JSON 对象的参数结构。
      */
     private Map<String, Object> parseObject(String schemaJson) {

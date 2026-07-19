@@ -5,6 +5,8 @@ import java.util.Objects;
 
 /**
  * 保存一次 Thread 实际使用的工作区根目录和当前工作目录。
+ *
+ * <p>真实路径使用宿主机 {@link Path}，模型可见的相对工作目录固定使用正斜杠。</p>
  */
 public record WorkspaceDescriptor(
         String workspaceId,
@@ -24,7 +26,10 @@ public record WorkspaceDescriptor(
         if (!currentDirectory.startsWith(root)) {
             throw new IllegalArgumentException("当前工作目录必须位于工作区根目录内");
         }
-        relativeCurrentDirectory = requireText(relativeCurrentDirectory, "relativeCurrentDirectory");
+        relativeCurrentDirectory = requireText(
+                relativeCurrentDirectory,
+                "relativeCurrentDirectory"
+        ).replace('\\', '/');
     }
 
     /**

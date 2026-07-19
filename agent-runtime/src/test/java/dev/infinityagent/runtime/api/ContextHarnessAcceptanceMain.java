@@ -1,20 +1,30 @@
 package dev.infinityagent.runtime.api;
 
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.model.TaskModelSnapshot;
 import dev.infinityagent.domain.task.AgentStep;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.task.StepStatus;
+import dev.infinityagent.domain.task.TaskStatus;
+import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.model.info.ModelCapabilities;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.runtime.step.TurnContextSnapshot;
 import dev.infinityagent.runtime.step.WorldStateDiff;
 import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.runtime.store.InMemoryAgentStateStore;
+import dev.infinityagent.runtime.store.ActiveTaskCreation;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.ModelStepPreparation;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -66,7 +76,7 @@ public final class ContextHarnessAcceptanceMain {
     }
 
     /**
-     * 验证两个完全一致的世界状态不会生成重复开发者消息。
+     * 验证两个完全一致的世界状态不会生成重复上下文消息。
      */
     private static void unchangedDiffIsEmpty() {
         WorldStateSnapshot previous = snapshot("r1", "规则一", "main");
@@ -77,7 +87,7 @@ public final class ContextHarnessAcceptanceMain {
     }
 
     /**
-     * 验证修改分区只注入新正文，删除分区产生明确撤销标记。
+     * 验证修改分区明确替换旧上下文，删除分区产生明确撤销标记。
      */
     private static void changedAndRemovedSections() {
         WorldStateSnapshot previous = snapshot("r1", "规则一", "main");
@@ -96,6 +106,8 @@ public final class ContextHarnessAcceptanceMain {
                 "变化与删除分区顺序错误"
         );
         assertTrue(diff.modelContext().contains("规则二"), "修改分区正文缺失");
+        assertTrue(diff.modelContext().contains("替换此前提供的全部项目指令"),
+                "项目指令修改缺少显式替换说明");
         assertTrue(diff.modelContext().contains("world-state-removed"), "删除分区撤销说明缺失");
         assertTrue(!diff.modelContext().contains("规则一"), "旧分区正文被错误重复注入");
     }
@@ -113,35 +125,42 @@ public final class ContextHarnessAcceptanceMain {
         ModelRef model = new ModelRef("fake", "deterministic-v1");
         WorkspaceRef workspace = new WorkspaceRef("fixture", "module/src");
         store.createThread(threadId, model, workspace, now);
-        store.createTurn(turnId, threadId, "读取代码", now);
         AgentTask task = AgentTask.regular(
                 taskId,
                 threadId,
                 turnId,
-                model,
+                modelSnapshot(model),
                 8,
                 4096,
                 true,
                 "config-v1",
-                "r1",
                 now
-        );
-        store.insertTask(task);
+        ).withStatus(TaskStatus.QUEUED, now);
+        store.createActiveTask(activeTaskCreation(task, "读取代码", now));
         WorldStateSnapshot snapshot = snapshot("r1", "规则一", "main");
-        store.insertStep(new AgentStep(
+        AgentStep step = new AgentStep(
                 stepId,
                 taskId,
                 1,
                 1,
-                StepStatus.COMPLETED,
+                StepStatus.MODEL_RUNNING,
                 "step-fingerprint",
                 "tool-catalog",
                 snapshot.hash(),
                 snapshot.workspaceRevision(),
                 now,
                 now
-        ));
-        store.saveWorldStateSnapshot(threadId, turnId, taskId, stepId, snapshot, now);
+        );
+        assertTrue(store.prepareModelStep(
+                threadId, turnId, taskId, task.attempt(),
+                new ModelStepPreparation(step, snapshot, List.of(), List.of(), now)
+        ), "步骤与世界状态没有原子持久化");
+        assertTrue(store.completeStep(
+                step.withStatus(StepStatus.COMPLETED, now),
+                task.attempt(),
+                new ItemWrite(UUID.randomUUID(), AgentItemType.STEP_COMPLETED, "{}", now),
+                now
+        ), "步骤没有原子完成");
         assertEquals(snapshot, store.findWorldStateSnapshot(stepId).orElseThrow(),
                 "按步骤恢复世界状态失败");
         assertEquals(snapshot, store.findLatestCompletedWorldStateSnapshot(taskId).orElseThrow(),
@@ -160,20 +179,29 @@ public final class ContextHarnessAcceptanceMain {
         ModelRef model = new ModelRef("fake", "deterministic-v1");
         WorkspaceRef workspace = new WorkspaceRef("repo-a", "services/order");
         var thread = store.createThread(threadId, model, workspace, now);
-        AgentTurn turn = store.createTurn(turnId, threadId, "分析订单服务", now);
         AgentTask task = AgentTask.regular(
                 taskId,
                 threadId,
                 turnId,
-                model,
+                modelSnapshot(model),
                 8,
                 4096,
                 true,
                 "config-v1",
-                "r1",
                 now
+        ).withStatus(TaskStatus.QUEUED, now);
+        store.createActiveTask(activeTaskCreation(task, "分析订单服务", now));
+        AgentTurn turn = store.findTurn(turnId).orElseThrow();
+        TurnContextSnapshot context = TurnContextSnapshot.from(
+                task,
+                turn,
+                thread,
+                new ModelInfo(
+                        task.modelRef(), ModelProtocol.FAKE,
+                        ModelCapabilities.compatibleDefault(), "测试基础指令",
+                        "default-v1", "default-route-v1"
+                )
         );
-        TurnContextSnapshot context = TurnContextSnapshot.from(task, turn, thread);
         assertEquals(workspace, context.workspaceRef(), "轮次上下文丢失工作区绑定");
     }
 
@@ -199,6 +227,29 @@ public final class ContextHarnessAcceptanceMain {
                                 gitStatus
                         )
                 )
+        );
+    }
+
+    /** 创建与 Fake ModelInfo 一致的无凭证任务模型快照。 */
+    private static TaskModelSnapshot modelSnapshot(ModelRef modelRef) {
+        return new TaskModelSnapshot(
+                modelRef, "FAKE", "测试基础指令", true, false, false, false,
+                "default-v1", "default-route-v1"
+        );
+    }
+
+    /** 创建与生产提交循环相同的 Active Turn 分配命令。 */
+    private static ActiveTaskCreation activeTaskCreation(
+            AgentTask task,
+            String userInput,
+            Instant now
+    ) {
+        return new ActiveTaskCreation(
+                task,
+                userInput,
+                new ItemWrite(UUID.randomUUID(), AgentItemType.USER_MESSAGE, "{}", now),
+                new ItemWrite(UUID.randomUUID(), AgentItemType.TASK_QUEUED, "{}", now),
+                now
         );
     }
 

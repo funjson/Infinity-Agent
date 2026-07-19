@@ -37,7 +37,7 @@ public record InfinityWorkspaceProperties(
                 ? List.of()
                 : List.copyOf(instructionFallbackFileNames);
         limits = limits == null ? new LimitProperties(null, null, null, null, null, null,
-                null, null, null, null, null, null) : limits;
+                null, null, null, null, null, null, null) : limits;
     }
 
     /**
@@ -97,6 +97,7 @@ public record InfinityWorkspaceProperties(
      * @param maxProjectInstructionBytes 项目指令总字节数
      * @param maxContextBytes 模型仓库上下文字节数
      * @param maxFileReadBytes 单次文件读取字节数
+     * @param maxFileScanBytes 按行定位时允许扫描的文件字节数
      * @param maxFileReadLines 单次文件读取行数
      * @param maxListEntries 文件列表条目数
      * @param maxListDepth 文件列表深度
@@ -111,6 +112,7 @@ public record InfinityWorkspaceProperties(
             Integer maxProjectInstructionBytes,
             Integer maxContextBytes,
             Integer maxFileReadBytes,
+            Long maxFileScanBytes,
             Integer maxFileReadLines,
             Integer maxListEntries,
             Integer maxListDepth,
@@ -132,6 +134,9 @@ public record InfinityWorkspaceProperties(
                     value(maxProjectInstructionBytes, defaults.maxProjectInstructionBytes()),
                     value(maxContextBytes, defaults.maxContextBytes()),
                     value(maxFileReadBytes, defaults.maxFileReadBytes()),
+                    maxFileScanBytes == null
+                            ? defaults.maxFileScanBytes()
+                            : maxFileScanBytes,
                     value(maxFileReadLines, defaults.maxFileReadLines()),
                     value(maxListEntries, defaults.maxListEntries()),
                     value(maxListDepth, defaults.maxListDepth()),

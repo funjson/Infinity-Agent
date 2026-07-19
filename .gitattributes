@@ -1,0 +1,11 @@
+# 源码和文档统一以 LF 入库及检出，避免跨平台验收出现无意义的整文件换行差异。
+* text=auto eol=lf
+
+# Shell、Python 和 Maven POSIX Wrapper 显式固定 LF，避免 Windows checkout 破坏解释器首行。
+*.sh text eol=lf
+*.py text eol=lf
+mvnw text eol=lf
+
+# Windows 原生入口固定 CRLF；PowerShell 脚本自身包含 UTF-8 BOM 以兼容 Windows PowerShell 5.1。
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

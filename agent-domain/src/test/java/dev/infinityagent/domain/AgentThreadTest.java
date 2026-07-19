@@ -4,6 +4,7 @@ package dev.infinityagent.domain;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.thread.ThreadStatus;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -41,5 +42,15 @@ class AgentThreadTest {
                 IllegalStateException.class,
                 () -> archived.transitionTo(ThreadStatus.RUNNING, now.plusSeconds(4))
         );
+    }
+
+    /**
+     * 验证逻辑工作区路径在 Windows 输入下仍使用跨平台正斜杠表示。
+     */
+    @Test
+    void normalizesLogicalWorkspacePathToPortableSeparators() {
+        WorkspaceRef workspace = new WorkspaceRef("fixture", "module\\src");
+
+        assertEquals("module/src", workspace.workingDirectory());
     }
 }

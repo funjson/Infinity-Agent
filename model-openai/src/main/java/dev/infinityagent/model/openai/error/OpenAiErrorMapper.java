@@ -2,6 +2,7 @@ package dev.infinityagent.model.openai.error;
 
 import com.openai.errors.OpenAIInvalidDataException;
 import com.openai.errors.OpenAIServiceException;
+import dev.infinityagent.domain.cancellation.CancellationRequestedException;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 
@@ -29,6 +30,11 @@ public final class OpenAiErrorMapper {
      */
     public static ModelException map(RuntimeException failure) {
         Objects.requireNonNull(failure, "failure 不能为空");
+        if (failure instanceof CancellationRequestedException cancellation) {
+            // 取消异常用于驱动 Agent Task 退出，不属于模型供应商错误。
+            // 即使未来调用方调整捕获边界，也不能把取消误分类成可重试传输故障。
+            throw cancellation;
+        }
         if (failure instanceof ModelException modelException) {
             return modelException;
         }

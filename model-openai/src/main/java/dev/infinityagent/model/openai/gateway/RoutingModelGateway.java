@@ -2,6 +2,9 @@ package dev.infinityagent.model.openai.gateway;
 
 import dev.infinityagent.domain.cancellation.CancellationSignal;
 import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.ModelProviderCatalog;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.model.output.ModelStep;
@@ -18,15 +21,19 @@ import java.util.Set;
  * <p>路由发生在 Runtime 与供应商适配器之间，Runtime 因而不需要感知 Responses、
  * Chat Completions 或测试模型的具体请求对象。</p>
  */
-public final class RoutingModelGateway implements ModelGateway {
+public final class RoutingModelGateway implements ModelGateway, ModelProviderCatalog, ModelInfoCatalog {
     private final Map<String, ModelGateway> delegates;
+    private final Map<dev.infinityagent.domain.model.ModelRef, ModelInfo> modelInfos;
 
     /**
      * 创建并校验供应商路由表。
      *
      * @param delegates 供应商标识到具体模型网关的映射
      */
-    public RoutingModelGateway(Map<String, ModelGateway> delegates) {
+    public RoutingModelGateway(
+            Map<String, ModelGateway> delegates,
+            Map<dev.infinityagent.domain.model.ModelRef, ModelInfo> modelInfos
+    ) {
         Objects.requireNonNull(delegates, "delegates 不能为空");
         Map<String, ModelGateway> copy = new LinkedHashMap<>();
         delegates.forEach((providerId, gateway) -> {
@@ -40,6 +47,25 @@ public final class RoutingModelGateway implements ModelGateway {
             throw new IllegalArgumentException("模型路由表不能为空");
         }
         this.delegates = Map.copyOf(copy);
+        Objects.requireNonNull(modelInfos, "modelInfos 不能为空");
+        Map<dev.infinityagent.domain.model.ModelRef, ModelInfo> infoCopy = new LinkedHashMap<>();
+        modelInfos.forEach((modelRef, modelInfo) -> {
+            Objects.requireNonNull(modelRef, "modelRef 不能为空");
+            Objects.requireNonNull(modelInfo, "modelInfo 不能为空");
+            if (!modelRef.equals(modelInfo.modelRef())) {
+                throw new IllegalArgumentException("模型目录键与 ModelInfo.modelRef 不一致");
+            }
+            if (!copy.containsKey(modelRef.providerId())) {
+                throw new IllegalArgumentException("模型没有对应的供应商路由：" + modelRef);
+            }
+            if (infoCopy.putIfAbsent(modelRef, modelInfo) != null) {
+                throw new IllegalArgumentException("重复模型配置：" + modelRef);
+            }
+        });
+        if (infoCopy.isEmpty()) {
+            throw new IllegalArgumentException("模型目录不能为空");
+        }
+        this.modelInfos = Map.copyOf(infoCopy);
     }
 
     /**
@@ -69,6 +95,7 @@ public final class RoutingModelGateway implements ModelGateway {
      *
      * @return 不可变供应商标识集合
      */
+    @Override
     public Set<String> providerIds() {
         return delegates.keySet();
     }
@@ -79,8 +106,27 @@ public final class RoutingModelGateway implements ModelGateway {
      * @param providerId 供应商标识
      * @return 已启用时为 {@code true}
      */
+    @Override
     public boolean supports(String providerId) {
         return delegates.containsKey(providerId);
+    }
+
+    /**
+     * 返回指定模型在 Turn 中冻结使用的协议与能力信息。
+     *
+     * @param modelRef 模型引用
+     * @return 静态模型信息
+     */
+    @Override
+    public ModelInfo require(dev.infinityagent.domain.model.ModelRef modelRef) {
+        ModelInfo modelInfo = modelInfos.get(Objects.requireNonNull(modelRef, "modelRef 不能为空"));
+        if (modelInfo == null) {
+            throw new ModelException(
+                    ModelErrorKind.UNSUPPORTED_CAPABILITY,
+                    "没有登记模型：" + modelRef.providerId() + "/" + modelRef.modelId()
+            );
+        }
+        return modelInfo;
     }
 
     /**

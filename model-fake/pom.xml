@@ -10,7 +10,7 @@
     </parent>
     <artifactId>model-fake</artifactId>
     <name>Infinity Agent 测试模型</name>
-    <description>提供确定性和脚本化模型实现，用于运行时测试与离线验收。</description>
+    <description>提供确定性和脚本化模型实现，用于运行时单元测试与场景验收。</description>
     <dependencies>
         <dependency>
             <groupId>dev.infinityagent</groupId>

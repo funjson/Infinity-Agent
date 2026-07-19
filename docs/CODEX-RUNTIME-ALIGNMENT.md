@@ -4,16 +4,23 @@
 
 本文以 OpenAI Codex 公开仓库的 Runtime 代码为设计参考。目标是复刻其可观察的工程语义，而不是逐行翻译 Rust 实现，也不声称覆盖 Codex 闭源云控制面。
 
-分析基线为公开仓库中的下列区域：
+分析基线固定为 OpenAI `codex` 仓库提交
+`5c0e582c59892dbec89af78ae62c784d3da6c9cb`。主要证据来自下列公开路径：
 
 ```text
-codex-rs/core/src/session
-codex-rs/core/src/tasks
-codex-rs/core/src/tools
-codex-rs/core/src/state
-codex-rs/core/src/responses_retry.rs
-codex-rs/core/tests/suite/tool_harness.rs
+codex-rs/protocol/src/protocol.rs
+codex-rs/core/src/session/
+codex-rs/core/src/tasks/
+codex-rs/core/src/tools/parallel.rs
+codex-rs/core/src/context_manager/
+codex-rs/core/src/context/turn_aborted.rs
+codex-rs/core/src/context/world_state/
+codex-rs/core/src/agents_md.rs
+codex-rs/core/src/client.rs
 ```
+
+这里记录的是公开代码能够证明的行为。MySQL 事务、跨 JVM Lease、持久化 Inbox 和
+Java 虚拟线程均属于 Infinity 工程适配，不作为 Codex 原生实现描述。
 
 ## 1. Submission Loop
 
@@ -77,6 +84,10 @@ ModelInvocationRuntime
 ToolCallRuntime
 TranscriptMapper
 ```
+
+当前 Infinity 模型网关仍是同步响应基线：只有完整 `ModelStep` 返回后才提交输出批次，
+尚未复现 Codex 的流式增量事件。该差异属于明确未完成边界，不能把同步 SDK 调用描述成
+“已对齐流式输出”。
 
 ## 4. Step Context Snapshot 与漂移
 
@@ -146,7 +157,7 @@ TaskAbortReason
 CancellationTokenSource
 AgentTaskScheduler.interrupt
 AgentHarness.forceAbort
-TranscriptEntryType.INTERRUPTION_MARKER
+TranscriptEntryType.CONTEXT 中的 <turn_aborted> 片段
 ```
 
 跨 JVM 中断通过 MySQL Task 状态传播，Lease Owner 在 Heartbeat 中观察 `INTERRUPTING`。
@@ -184,7 +195,8 @@ SessionSubmissionLoop 的 STEER
 RegularSessionTask 的 Step 安全点 drain
 ```
 
-下一阶段将补充持久化 mailbox phase 和更完整的多 Agent 消息语义。
+当前阶段只对齐单 Session 的 pending input 安全点；多 Agent mailbox 不属于本阶段能力，
+文档不预先承诺其数据模型。
 
 ## 10. 重试与异常
 

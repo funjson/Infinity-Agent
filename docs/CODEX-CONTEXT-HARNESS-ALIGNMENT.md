@@ -47,6 +47,10 @@ hash
 
 `comparisonState` 用于恢复和变化判断，`modelContext` 是当前需要提供给模型的文本。两者分开，避免为了判断变化而依赖不可控的自然语言比较。
 
+Codex 的 World State 分区由各自 renderer 生成 contextual user fragment。Infinity Agent 对应使用
+`TranscriptEntryType.CONTEXT` 保存这些片段，并在模型协议层映射为 User 角色；仓库内容、AGENTS.md、
+Git 状态和中断边界都不能提升为 Developer 指令。
+
 ## 3. Step 前持久化
 
 执行顺序为：
@@ -81,6 +85,9 @@ AGENTS.md
 
 所有文档共享总字节预算，记录来源、截断状态和指纹。项目指令被标记为工作区范围内的工程规则，但不能提升文件、网络、命令或外部系统权限。
 
+当项目指令变化时，新片段明确声明替换此前全部项目指令；当项目指令消失时，明确声明旧指令不再适用。
+这与 Codex `AgentsMdState` 的替换和删除语义一致，避免旧文本仍留在历史时继续生效。
+
 ## 5. Steer 与上下文安全点
 
 阶段二已经实现 Steer 输入队列。阶段四保持同一原则：
@@ -100,5 +107,14 @@ AGENTS.md
 - Shell 环境快照；
 - 写权限和网络权限世界状态；
 - Turn Diff 的文件修改展示。
+- 由可信 Workspace Manager 创建并登记 linked worktree 与公共 Git 元数据边界。
+
+Codex 当前允许 AGENTS 文件本身是符号链接；Infinity Agent 阶段四沿用统一工作区路径策略拒绝符号链接，
+这是额外的本地安全加固，而不是 Codex 原始行为。若后续放宽，必须单独定义只针对项目指令的安全读取策略。
 
 当前实现为后续能力预留了稳定 Section、Step 快照和持久化扩展点，不会把这些未完成能力描述为已经复刻。
+
+只读 Git 服务会验证 git-dir、common-dir、objects 和 alternates 均在管理员登记边界内。因此只登记
+linked worktree 目录、而公共元数据仍位于外部主仓库的常见拓扑会被拒绝。这是阶段四的明确安全边界，
+不是 Codex Worktree 能力的等价实现；后续必须由可信 Workspace Manager 建立完整边界，不能在只读工具
+中临时绕过验证。

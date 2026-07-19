@@ -1,3 +1,0 @@
-### mvnw version
-Downloading Apache Maven 3.9.16...
-curl: (6) Could not resolve host: dlcdn.apache.org

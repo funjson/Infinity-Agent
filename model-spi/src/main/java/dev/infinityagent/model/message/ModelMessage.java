@@ -9,6 +9,7 @@ public sealed interface ModelMessage
                 UserModelMessage,
                 AssistantTextMessage,
                 AssistantToolCallMessage,
+                ProviderStateMessage,
                 ToolResultMessage {
 
     /**

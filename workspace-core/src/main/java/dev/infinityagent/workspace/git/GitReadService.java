@@ -5,6 +5,7 @@ import dev.infinityagent.workspace.config.WorkspaceLimits;
 import dev.infinityagent.workspace.context.Utf8Text;
 import dev.infinityagent.workspace.context.WorkspaceHashing;
 import dev.infinityagent.workspace.model.WorkspaceDescriptor;
+import dev.infinityagent.workspace.path.WorkspaceAccessException;
 import dev.infinityagent.workspace.path.WorkspacePathResolver;
 
 import java.io.ByteArrayOutputStream;
@@ -17,10 +18,12 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -53,7 +56,17 @@ public final class GitReadService {
      * @return Git 状态快照
      */
     public GitStatusSnapshot status(WorkspaceDescriptor workspace) {
-        Path repositoryRoot = repositoryRoot(workspace);
+        RepositoryLayout layout = repositoryLayout(workspace);
+        return status(workspace, layout);
+    }
+
+    /**
+     * 在仓库布局完成安全校验后读取状态，避免同一操作重复解析 Git 元数据。
+     */
+    private GitStatusSnapshot status(
+            WorkspaceDescriptor workspace,
+            RepositoryLayout layout
+    ) {
         GitCommandResult branchResult = execute(workspace, gitCommand(
                 "branch", "--show-current"
         )).requireSuccess("读取 Git 分支");
@@ -73,7 +86,7 @@ public final class GitReadService {
                 statusResult.output(),
                 statusResult.truncated()
         );
-        List<GitStatusEntry> entries = parseStatus(parseableStatus, workspace, repositoryRoot);
+        List<GitStatusEntry> entries = parseStatus(parseableStatus, workspace, layout.repositoryRoot());
         String canonical = branch + "\n" + head + "\n" + statusResult.fullOutputHash();
         return new GitStatusSnapshot(
                 branch,
@@ -93,16 +106,15 @@ public final class GitReadService {
      * @return 有界统一差异
      */
     public String diff(WorkspaceDescriptor workspace, boolean staged, String path) {
-        List<String> command = new ArrayList<>(gitCommand("diff"));
-        command.add("--no-ext-diff");
-        command.add("--no-color");
-        command.add("--unified=3");
-        command.add("--no-textconv");
-        command.add("--ignore-submodules=all");
-        if (staged) {
-            command.add("--cached");
+        repositoryLayout(workspace);
+        List<String> safePaths = safeDiffPaths(workspace, staged, path);
+        if (safePaths.isEmpty()) {
+            return "[没有 Git 差异]\n";
         }
-        addPathSpec(workspace, command, path);
+        List<String> command = diffCommand(staged);
+        command.add("--unified=3");
+        command.add("--");
+        command.addAll(safePaths);
         GitCommandResult result = execute(workspace, command).requireSuccess("读取 Git 差异");
         String output = result.output();
         if (result.truncated()) {
@@ -124,6 +136,7 @@ public final class GitReadService {
             int requestedLimit,
             String path
     ) {
+        repositoryLayout(workspace);
         int limit = Math.max(1, Math.min(requestedLimit, 100));
         List<String> command = new ArrayList<>(gitCommand(
                 "log", "--no-color", "-n", Integer.toString(limit),
@@ -168,8 +181,9 @@ public final class GitReadService {
             WorkspaceDescriptor workspace,
             String instructionHash
     ) {
-        GitStatusSnapshot snapshot = status(workspace);
-        Path repositoryRoot = repositoryRoot(workspace);
+        RepositoryLayout layout = repositoryLayout(workspace);
+        GitStatusSnapshot snapshot = status(workspace, layout);
+        Path repositoryRoot = layout.repositoryRoot();
         StringBuilder canonical = new StringBuilder()
                 .append(snapshot.head()).append('\n')
                 .append(snapshot.hash()).append('\n')
@@ -211,16 +225,39 @@ public final class GitReadService {
      * <p>porcelain 状态路径相对于 Git 仓库根目录，而不是进程当前工作目录。后续计算
      * 脏文件内容指纹必须使用同一个根目录，否则嵌套工作目录中的内容变化会被遗漏。</p>
      */
-    private Path repositoryRoot(WorkspaceDescriptor workspace) {
-        GitCommandResult result = execute(workspace, gitCommand(
+    private RepositoryLayout repositoryLayout(WorkspaceDescriptor workspace) {
+        GitCommandResult rootResult = execute(workspace, gitCommand(
                 "rev-parse", "--show-toplevel"
         )).requireSuccess("解析 Git 仓库根目录");
         try {
-            Path root = Path.of(result.output().strip()).toRealPath();
-            if (!root.startsWith(workspace.root())) {
-                throw new GitReadException("Git 仓库根目录超出工作区边界");
-            }
-            return root;
+            Path root = requireAllowedDirectory(
+                    workspace,
+                    rootResult.output(),
+                    "Git 仓库根目录"
+            );
+            Path gitDirectory = requireAllowedDirectory(
+                    workspace,
+                    execute(workspace, gitCommand(
+                            "rev-parse", "--absolute-git-dir"
+                    )).requireSuccess("解析 Git 元数据目录").output(),
+                    "Git 元数据目录"
+            );
+            Path commonDirectory = requireAllowedDirectory(
+                    workspace,
+                    execute(workspace, gitCommand(
+                            "rev-parse", "--git-common-dir"
+                    )).requireSuccess("解析 Git 公共元数据目录").output(),
+                    "Git 公共元数据目录"
+            );
+            Path objectDirectory = requireAllowedDirectory(
+                    workspace,
+                    execute(workspace, gitCommand(
+                            "rev-parse", "--git-path", "objects"
+                    )).requireSuccess("解析 Git 对象目录").output(),
+                    "Git 对象目录"
+            );
+            validateAlternates(workspace, objectDirectory);
+            return new RepositoryLayout(root, gitDirectory, commonDirectory, objectDirectory);
         } catch (IOException | RuntimeException failure) {
             if (failure instanceof GitReadException gitFailure) {
                 throw gitFailure;
@@ -242,6 +279,7 @@ public final class GitReadService {
         List<String> command = new ArrayList<>(List.of(
                 "git",
                 "--no-optional-locks",
+                "--literal-pathspecs",
                 "-c", "core.fsmonitor=false",
                 "-c", "core.quotepath=false",
                 "-c", "submodule.recurse=false",
@@ -271,15 +309,7 @@ public final class GitReadService {
         ProcessBuilder builder = new ProcessBuilder(command)
                 .directory(workspace.currentDirectory().toFile())
                 .redirectErrorStream(true);
-        Map<String, String> environment = builder.environment();
-        environment.put("GIT_TERMINAL_PROMPT", "0");
-        environment.put("GIT_CONFIG_NOSYSTEM", "1");
-        environment.put("GIT_CONFIG_GLOBAL", nullDevice());
-        environment.put("GIT_OPTIONAL_LOCKS", "0");
-        environment.put("GIT_PAGER", "cat");
-        environment.put("PAGER", "cat");
-        environment.put("GIT_EXTERNAL_DIFF", "");
-        environment.put("LC_ALL", "C");
+        configureEnvironment(builder.environment());
         Process process = null;
         try {
             process = builder.start();
@@ -345,6 +375,24 @@ public final class GitReadService {
         } catch (IOException failure) {
             throw new GitReadException("启动 Git 只读命令失败：" + failure.getClass().getSimpleName(), failure);
         }
+    }
+
+    /**
+     * 清理能够改变仓库发现、对象目录、索引或配置来源的继承环境，并写入固定只读项。
+     *
+     * <p>该方法保留包级可见性，便于不启动外部进程就验证完整环境收敛规则。</p>
+     */
+    static void configureEnvironment(Map<String, String> environment) {
+        // Windows 环境变量大小写不敏感；统一转大写比较可让同一规则跨平台成立。
+        environment.keySet().removeIf(key -> key.toUpperCase(Locale.ROOT).startsWith("GIT_"));
+        environment.put("GIT_TERMINAL_PROMPT", "0");
+        environment.put("GIT_CONFIG_NOSYSTEM", "1");
+        environment.put("GIT_CONFIG_GLOBAL", nullDevice());
+        environment.put("GIT_OPTIONAL_LOCKS", "0");
+        environment.put("GIT_PAGER", "cat");
+        environment.put("PAGER", "cat");
+        environment.put("GIT_EXTERNAL_DIFF", "");
+        environment.put("LC_ALL", "C");
     }
 
     /**
@@ -426,8 +474,15 @@ public final class GitReadService {
                 original = records[++recordIndex];
             }
             Path candidate = repositoryRoot.resolve(path).normalize();
+            Path originalCandidate = original.isEmpty()
+                    ? null
+                    : repositoryRoot.resolve(original).normalize();
+            boolean originalDenied = originalCandidate != null
+                    && (!originalCandidate.startsWith(workspace.root())
+                    || pathResolver.isDenied(workspace, originalCandidate));
             if (!candidate.startsWith(workspace.root())
-                    || pathResolver.isDenied(workspace, candidate)) {
+                    || pathResolver.isDenied(workspace, candidate)
+                    || originalDenied) {
                 continue;
             }
             entries.add(new GitStatusEntry(
@@ -487,6 +542,208 @@ public final class GitReadService {
         }
         command.add("--");
         command.add(pathResolver.validateGitPath(workspace, path));
+    }
+
+    /**
+     * 创建关闭外部差异、文本转换和子模块递归的统一 Diff 命令。
+     */
+    private static List<String> diffCommand(boolean staged) {
+        List<String> command = new ArrayList<>(gitCommand(
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                "--relative"
+        ));
+        if (staged) {
+            command.add("--cached");
+        }
+        return command;
+    }
+
+    /**
+     * 先读取 NUL 分隔的变化路径并执行敏感路径过滤，再允许 Git 生成正文差异。
+     *
+     * <p>不能先读取完整 Diff 再尝试解析头部，因为文件名可以包含换行和类似补丁头的
+     * 文本。重命名或复制只要任一端命中敏感策略，就同时排除两端，避免安全目标路径
+     * 暴露原敏感文件内容。</p>
+     */
+    private List<String> safeDiffPaths(
+            WorkspaceDescriptor workspace,
+            boolean staged,
+            String requestedPath
+    ) {
+        String pathSpec = requestedPath == null || requestedPath.isBlank()
+                ? "."
+                : pathResolver.validateGitPath(workspace, requestedPath);
+        List<String> command = diffCommand(staged);
+        command.add("--name-status");
+        command.add("-z");
+        command.add("--find-renames");
+        command.add("--");
+        // 即使调用方指定单个目标，也要先观察当前工作目录的完整重命名关系。
+        // Git 在只给目标 pathspec 时可能把“敏感源 -> 普通目标”降级成新增文件，
+        // 从而丢失用于安全过滤的源路径。
+        command.add(".");
+        GitCommandResult result = execute(workspace, command)
+                .requireSuccess("读取 Git 差异路径清单");
+        if (result.truncated()) {
+            // 只处理部分路径清单虽然不会直接泄密，却会让“完整差异”语义变得不可解释。
+            // 因此达到安全预算时关闭失败，而不是退回未过滤的整仓库 Diff。
+            throw new GitReadException("Git 差异路径清单达到安全过滤预算");
+        }
+        return parseSafeDiffPaths(workspace, result.output(), pathSpec);
+    }
+
+    /**
+     * 解析 {@code --name-status -z} 输出并保留稳定顺序的安全路径。
+     */
+    private List<String> parseSafeDiffPaths(
+            WorkspaceDescriptor workspace,
+            String output,
+            String requestedPath
+    ) {
+        String[] tokens = output.split("\u0000", -1);
+        Set<String> safePaths = new LinkedHashSet<>();
+        for (int index = 0; index < tokens.length;) {
+            String token = tokens[index++];
+            if (token.isEmpty()) {
+                continue;
+            }
+            String status;
+            String firstPath;
+            int tab = token.indexOf('\t');
+            if (tab >= 0) {
+                status = token.substring(0, tab);
+                firstPath = token.substring(tab + 1);
+            } else {
+                status = token;
+                if (index >= tokens.length || tokens[index].isEmpty()) {
+                    throw new GitReadException("Git 差异路径清单格式不完整");
+                }
+                firstPath = tokens[index++];
+            }
+            if (status.startsWith("R") || status.startsWith("C")) {
+                if (index >= tokens.length || tokens[index].isEmpty()) {
+                    throw new GitReadException("Git 重命名差异缺少目标路径");
+                }
+                String secondPath = tokens[index++];
+                if (isSafeGitOutputPath(workspace, firstPath)
+                        && isSafeGitOutputPath(workspace, secondPath)
+                        && (matchesRequestedPath(firstPath, requestedPath)
+                        || matchesRequestedPath(secondPath, requestedPath))) {
+                    safePaths.add(normalizeGitOutputPath(firstPath));
+                    safePaths.add(normalizeGitOutputPath(secondPath));
+                }
+                continue;
+            }
+            if (isSafeGitOutputPath(workspace, firstPath)
+                    && matchesRequestedPath(firstPath, requestedPath)) {
+                safePaths.add(normalizeGitOutputPath(firstPath));
+            }
+        }
+        return List.copyOf(safePaths);
+    }
+
+    /**
+     * 判断 Git 自身返回的相对路径仍满足当前工作目录和敏感路径策略。
+     */
+    private boolean isSafeGitOutputPath(
+            WorkspaceDescriptor workspace,
+            String gitPath
+    ) {
+        try {
+            pathResolver.validateGitPath(workspace, normalizeGitOutputPath(gitPath));
+            return true;
+        } catch (WorkspaceAccessException denied) {
+            return false;
+        }
+    }
+
+    /**
+     * 把 Git for Windows 返回的分隔符归一化为工具协议固定使用的正斜杠。
+     */
+    private static String normalizeGitOutputPath(String value) {
+        return value.replace('\\', '/');
+    }
+
+    /**
+     * 判断 Git 返回路径是否位于调用方请求的 literal 文件或目录范围内。
+     */
+    private static boolean matchesRequestedPath(String gitPath, String requestedPath) {
+        String normalizedPath = normalizeGitOutputPath(gitPath);
+        String normalizedRequest = normalizeGitOutputPath(requestedPath);
+        return ".".equals(normalizedRequest)
+                || normalizedPath.equals(normalizedRequest)
+                || normalizedPath.startsWith(normalizedRequest + "/");
+    }
+
+    /**
+     * 把 Git 返回的绝对或当前目录相对路径解析成真实目录并验证工作区边界。
+     */
+    private Path requireAllowedDirectory(
+            WorkspaceDescriptor workspace,
+            String value,
+            String label
+    ) throws IOException {
+        String text = value.strip();
+        if (text.isEmpty() || text.indexOf('\u0000') >= 0) {
+            throw new GitReadException(label + "输出为空或包含非法字符");
+        }
+        Path raw = Path.of(text);
+        Path candidate = raw.isAbsolute()
+                ? raw
+                : workspace.currentDirectory().resolve(raw);
+        Path real = candidate.normalize().toRealPath();
+        if (!real.startsWith(workspace.root())
+                || !Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) {
+            throw new GitReadException(label + "超出工作区允许边界");
+        }
+        return real;
+    }
+
+    /**
+     * 验证仓库对象替代目录没有把对象读取重定向到工作区之外。
+     */
+    private void validateAlternates(
+            WorkspaceDescriptor workspace,
+            Path objectDirectory
+    ) throws IOException {
+        Path alternates = objectDirectory.resolve("info").resolve("alternates");
+        if (!Files.exists(alternates, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        if (Files.isSymbolicLink(alternates)
+                || !Files.isRegularFile(alternates, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(alternates) > limits.maxGitOutputBytes()) {
+            throw new GitReadException("Git 对象替代目录配置不符合安全边界");
+        }
+        for (String line : Files.readAllLines(alternates, java.nio.charset.StandardCharsets.UTF_8)) {
+            if (line.isBlank()) {
+                continue;
+            }
+            Path configured = Path.of(line);
+            Path candidate = configured.isAbsolute()
+                    ? configured
+                    : objectDirectory.resolve(configured);
+            Path real = candidate.normalize().toRealPath();
+            if (!real.startsWith(workspace.root())
+                    || !Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) {
+                throw new GitReadException("Git 对象替代目录超出工作区允许边界");
+            }
+        }
+    }
+
+    /**
+     * 保存一次校验通过的 Git 工作树和元数据目录布局。
+     */
+    private record RepositoryLayout(
+            Path repositoryRoot,
+            Path gitDirectory,
+            Path commonDirectory,
+            Path objectDirectory
+    ) {
     }
 
     /**

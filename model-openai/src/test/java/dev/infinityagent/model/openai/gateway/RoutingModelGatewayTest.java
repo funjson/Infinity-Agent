@@ -4,6 +4,9 @@ import dev.infinityagent.domain.cancellation.CancellationSignal;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.model.ModelGateway;
 import dev.infinityagent.model.exception.ModelException;
+import dev.infinityagent.model.info.ModelCapabilities;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.output.ModelStopReason;
 import dev.infinityagent.model.output.ModelTextOutput;
@@ -32,9 +35,18 @@ class RoutingModelGatewayTest {
                 ModelStopReason.FINAL,
                 ModelUsage.unknown()
         );
+        ModelRef openaiRef = new ModelRef("openai", "test-model");
+        ModelRef deepseekRef = new ModelRef("deepseek", "test-model");
         RoutingModelGateway gateway = new RoutingModelGateway(Map.of(
                 "openai", openai,
                 "deepseek", deepseek
+        ), Map.of(
+                openaiRef, new ModelInfo(openaiRef, ModelProtocol.OPENAI_RESPONSES,
+                        ModelCapabilities.compatibleDefault(), "测试基础指令",
+                        "default-v1", "default-route-v1"),
+                deepseekRef, new ModelInfo(deepseekRef, ModelProtocol.OPENAI_CHAT_COMPLETIONS,
+                        ModelCapabilities.compatibleDefault(), "测试基础指令",
+                        "default-v1", "default-route-v1")
         ));
 
         ModelStep result = gateway.generate(request("deepseek"), CancellationSignal.NONE);
@@ -45,6 +57,7 @@ class RoutingModelGatewayTest {
 
     @Test
     void 未注册供应商返回稳定模型异常() {
+        ModelRef openaiRef = new ModelRef("openai", "test-model");
         RoutingModelGateway gateway = new RoutingModelGateway(Map.of(
                 "openai",
                 (request, cancellationSignal) -> new ModelStep(
@@ -52,6 +65,11 @@ class RoutingModelGatewayTest {
                         ModelStopReason.FINAL,
                         ModelUsage.unknown()
                 )
+        ), Map.of(
+                openaiRef,
+                new ModelInfo(openaiRef, ModelProtocol.OPENAI_RESPONSES,
+                        ModelCapabilities.compatibleDefault(), "测试基础指令",
+                        "default-v1", "default-route-v1")
         ));
 
         assertThrows(
@@ -61,6 +79,14 @@ class RoutingModelGatewayTest {
     }
 
     private static ModelRequest request(String providerId) {
+        ModelRef modelRef = new ModelRef(providerId, "test-model");
+        ModelProtocol protocol = "openai".equals(providerId)
+                ? ModelProtocol.OPENAI_RESPONSES
+                : ModelProtocol.OPENAI_CHAT_COMPLETIONS;
+        ModelInfo modelInfo = new ModelInfo(
+                modelRef, protocol, ModelCapabilities.compatibleDefault(),
+                "测试基础指令", "default-v1", "default-route-v1"
+        );
         return new ModelRequest(
                 UUID.randomUUID(),
                 UUID.randomUUID(),
@@ -68,11 +94,13 @@ class RoutingModelGatewayTest {
                 UUID.randomUUID(),
                 1,
                 1,
+                1,
                 "snapshot",
-                new ModelRef(providerId, "test-model"),
+                modelRef,
+                modelInfo,
+                modelInfo.baseInstructions(),
                 List.of(),
                 List.of(),
-                true,
                 128
         );
     }

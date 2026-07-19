@@ -1,12 +1,13 @@
 package dev.infinityagent.domain.task;
 
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.model.TaskModelSnapshot;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
 /**
- * 表示由调度器执行的一次持久化 Agent 任务，并保存租约、恢复次数和进度。
+ * 表示由调度器执行的一次持久化 Agent 任务，并保存模型快照、租约、恢复次数和进度。
  */
 public record AgentTask(
         UUID id,
@@ -14,12 +15,11 @@ public record AgentTask(
         UUID turnId,
         TaskKind kind,
         TaskStatus status,
-        ModelRef modelRef,
+        TaskModelSnapshot modelSnapshot,
         int maxSteps,
         int maxOutputTokens,
         boolean parallelToolCalls,
         String configurationFingerprint,
-        String initialWorkspaceRevision,
         int attempt,
         int lastCompletedStep,
         String leaseOwner,
@@ -36,9 +36,8 @@ public record AgentTask(
         Objects.requireNonNull(turnId, "turnId must not be null");
         Objects.requireNonNull(kind, "kind must not be null");
         Objects.requireNonNull(status, "status must not be null");
-        Objects.requireNonNull(modelRef, "modelRef must not be null");
+        Objects.requireNonNull(modelSnapshot, "modelSnapshot must not be null");
         configurationFingerprint = requireText(configurationFingerprint, "configurationFingerprint");
-        initialWorkspaceRevision = requireText(initialWorkspaceRevision, "initialWorkspaceRevision");
         Objects.requireNonNull(createdAt, "createdAt must not be null");
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");
         if (maxSteps < 1 || maxOutputTokens < 1 || attempt < 1 || lastCompletedStep < 0) {
@@ -49,18 +48,20 @@ public record AgentTask(
         }
     }
     /**
-     * 创建尚未调度的普通 Agent 任务，并固定模型、预算、工具并行策略与初始工作区版本。
+     * 创建尚未调度的普通 Agent 任务，并固定无凭证模型快照、预算与工具并行策略。
+     *
+     * <p>工作区修订不属于任务级事实。Runtime 只在真实模型采样 Step 前捕获世界状态，
+     * 并把该 Step 使用的修订与完整快照一起持久化。</p>
      */
     public static AgentTask regular(
             UUID id,
             UUID threadId,
             UUID turnId,
-            ModelRef modelRef,
+            TaskModelSnapshot modelSnapshot,
             int maxSteps,
             int maxOutputTokens,
             boolean parallelToolCalls,
             String configurationFingerprint,
-            String initialWorkspaceRevision,
             Instant now
     ) {
         return new AgentTask(
@@ -69,12 +70,11 @@ public record AgentTask(
                 turnId,
                 TaskKind.REGULAR,
                 TaskStatus.CREATED,
-                modelRef,
+                modelSnapshot,
                 maxSteps,
                 maxOutputTokens,
                 parallelToolCalls,
                 configurationFingerprint,
-                initialWorkspaceRevision,
                 1,
                 0,
                 null,
@@ -123,6 +123,15 @@ public record AgentTask(
     }
 
     /**
+     * 返回任务创建时冻结模型快照中的 Provider 与模型标识。
+     *
+     * @return 不随恢复节点配置变化的模型引用
+     */
+    public ModelRef modelRef() {
+        return modelSnapshot.modelRef();
+    }
+
+    /**
      * 基于当前任务创建状态、恢复进度和租约信息更新后的不可变副本。
      */
     private AgentTask copy(
@@ -139,12 +148,11 @@ public record AgentTask(
                 turnId,
                 kind,
                 newStatus,
-                modelRef,
+                modelSnapshot,
                 maxSteps,
                 maxOutputTokens,
                 parallelToolCalls,
                 configurationFingerprint,
-                initialWorkspaceRevision,
                 newAttempt,
                 newLastCompletedStep,
                 newLeaseOwner,

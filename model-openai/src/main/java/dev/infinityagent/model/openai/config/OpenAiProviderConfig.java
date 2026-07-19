@@ -2,7 +2,11 @@ package dev.infinityagent.model.openai.config;
 
 import dev.infinityagent.model.protocol.ModelProtocol;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.Objects;
 
 /**
@@ -16,7 +20,6 @@ public final class OpenAiProviderConfig {
     private final String baseUrl;
     private final String apiKey;
     private final Duration timeout;
-    private final boolean strictToolSchema;
 
     /**
      * 创建并校验供应商连接配置。
@@ -26,15 +29,13 @@ public final class OpenAiProviderConfig {
      * @param baseUrl 请求基础地址
      * @param apiKey 供应商访问凭证
      * @param timeout 单次模型请求超时
-     * @param strictToolSchema 是否要求模型严格遵循工具参数结构
      */
     public OpenAiProviderConfig(
             String providerId,
             ModelProtocol protocol,
             String baseUrl,
             String apiKey,
-            Duration timeout,
-            boolean strictToolSchema
+            Duration timeout
     ) {
         this.providerId = requireText(providerId, "providerId");
         this.protocol = Objects.requireNonNull(protocol, "protocol 不能为空");
@@ -44,7 +45,6 @@ public final class OpenAiProviderConfig {
         this.baseUrl = normalizeBaseUrl(baseUrl);
         this.apiKey = requireText(apiKey, "apiKey");
         this.timeout = requirePositive(timeout, "timeout");
-        this.strictToolSchema = strictToolSchema;
     }
 
     /**
@@ -95,12 +95,23 @@ public final class OpenAiProviderConfig {
     }
 
     /**
-     * 返回是否启用严格工具参数结构。
+     * 计算不含 API Key 的供应商路由指纹。
      *
-     * @return 启用时为 {@code true}
+     * <p>Codex 的 Turn Context 同时冻结 ModelInfo 和 Model Provider。Infinity 在跨进程恢复时
+     * 不能持久化凭证，因此仅把影响调用语义的协议、规范化端点和超时纳入指纹。
+     * 如果这些值在任务恢复前发生变化，Runtime 将在发出模型请求前拒绝续跑。</p>
+     *
+     * @return 供应商路由 SHA-256 指纹
      */
-    public boolean strictToolSchema() {
-        return strictToolSchema;
+    public String routeFingerprint() {
+        String source = String.join("\n", providerId, protocol.name(), baseUrl, timeout.toString());
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(source.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException impossible) {
+            // SHA-256 是 JDK 必须提供的算法；若运行环境缺失，则不能安全恢复 Turn。
+            throw new IllegalStateException("当前 JDK 不支持 SHA-256", impossible);
+        }
     }
 
     /**
@@ -112,10 +123,9 @@ public final class OpenAiProviderConfig {
     public String toString() {
         return "OpenAiProviderConfig[providerId=" + providerId
                 + ", protocol=" + protocol
-                + ", baseUrl=" + baseUrl
+                + ", routeFingerprint=" + routeFingerprint()
                 + ", apiKey=***"
-                + ", timeout=" + timeout
-                + ", strictToolSchema=" + strictToolSchema + "]";
+                + ", timeout=" + timeout + "]";
     }
 
     /**

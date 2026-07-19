@@ -1,5 +1,7 @@
 # Infinity Agent V3 变更记录
 
+> 历史归档：本文记录 V3 当时的工程变化。V3 曾加入的伪依赖编译方式已在 S4.1 删除，不能作为当前验收依据。
+
 ## 版本升级
 
 ```text
@@ -20,7 +22,7 @@ V3：0.3.0-SNAPSHOT
 ### MySQL Store 编译问题
 
 - 修复任务租约 CAS 失败日志引用局部事务变量、导致主源码无法编译的问题；
-- 增加 Store 与控制面全量主源码离线编译门禁，避免只编译 Runtime 核心而遗漏适配层错误。
+- 当时增加过 Store 与控制面签名检查；该伪依赖编译方式已由真实 Maven Reactor 取代。
 
 ## 工程结构
 
@@ -62,7 +64,7 @@ model / recovery / scheduler / step / store / submission / support / tool
 - Harness、调度、工具派发、中断和恢复的关键分支增加中文原因说明；
 - 每个 Maven 模块新增中文 README 和完整类清单；
 - 新增编码规范、迁移说明和 V3 验收文档；
-- 新增全部测试源码离线编译门禁，覆盖 JUnit、Mockito、MockMvc、Flyway 与 Testcontainers 调用签名。
+- 当时增加过测试源码签名检查；S4.1 已删除该实现并改由真实 JUnit、Mockito、MockMvc、Flyway 与 Testcontainers 依赖编译和运行。
 
 ## Runtime 行为
 

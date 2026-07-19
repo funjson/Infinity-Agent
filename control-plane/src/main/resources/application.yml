@@ -39,6 +39,7 @@ infinity:
       retry-maximum-delay: ${INFINITY_AGENT_RETRY_MAXIMUM_DELAY:5s}
       graceful-cancellation-timeout: ${INFINITY_AGENT_GRACEFUL_CANCELLATION_TIMEOUT:100ms}
       task-lease-duration: ${INFINITY_AGENT_TASK_LEASE_DURATION:30s}
+      recovery-scan-interval: ${INFINITY_AGENT_RECOVERY_SCAN_INTERVAL:10s}
       max-concurrent-tasks: ${INFINITY_AGENT_MAX_CONCURRENT_TASKS:8}
       submission-queue-capacity: ${INFINITY_AGENT_SUBMISSION_QUEUE_CAPACITY:512}
 
@@ -51,35 +52,68 @@ infinity:
           base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
           api-key: ${OPENAI_API_KEY:}
           timeout: ${OPENAI_TIMEOUT:2m}
-          strict-tool-schema: true
+          models:
+            - model-id: ${OPENAI_MODEL:}
+              base-instructions: ${OPENAI_BASE_INSTRUCTIONS:}
+              function-tools: true
+              parallel-tool-calls: true
+              strict-tool-schema: true
+              reasoning-state-replay: true
         deepseek:
           enabled: ${INFINITY_MODEL_DEEPSEEK_ENABLED:false}
           protocol: OPENAI_CHAT_COMPLETIONS
           base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
           api-key: ${DEEPSEEK_API_KEY:}
           timeout: ${DEEPSEEK_TIMEOUT:2m}
-          strict-tool-schema: false
+          chat-wire:
+            instruction-role: SYSTEM
+            token-limit-field: MAX_TOKENS
+            parallel-tool-calls-parameter: false
+            strict-tool-schema-parameter: false
+            reasoning-content-replay: true
+          models:
+            - model-id: ${DEEPSEEK_MODEL:}
+              base-instructions: ${DEEPSEEK_BASE_INSTRUCTIONS:}
+              function-tools: true
+              parallel-tool-calls: false
+              strict-tool-schema: false
+              reasoning-state-replay: true
         glm:
           enabled: ${INFINITY_MODEL_GLM_ENABLED:false}
           protocol: OPENAI_CHAT_COMPLETIONS
           base-url: ${GLM_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
           api-key: ${GLM_API_KEY:}
           timeout: ${GLM_TIMEOUT:2m}
-          strict-tool-schema: false
+          chat-wire:
+            instruction-role: SYSTEM
+            token-limit-field: MAX_TOKENS
+          models:
+            - model-id: ${GLM_MODEL:}
+              base-instructions: ${GLM_BASE_INSTRUCTIONS:}
+              function-tools: true
         kimi:
           enabled: ${INFINITY_MODEL_KIMI_ENABLED:false}
           protocol: OPENAI_CHAT_COMPLETIONS
           base-url: ${KIMI_BASE_URL:https://api.moonshot.cn/v1}
           api-key: ${KIMI_API_KEY:}
           timeout: ${KIMI_TIMEOUT:2m}
-          strict-tool-schema: false
+          chat-wire:
+            instruction-role: SYSTEM
+            token-limit-field: MAX_TOKENS
+          models:
+            - model-id: ${KIMI_MODEL:}
+              base-instructions: ${KIMI_BASE_INSTRUCTIONS:}
+              function-tools: true
         vllm:
           enabled: ${INFINITY_MODEL_VLLM_ENABLED:false}
           protocol: ${VLLM_PROTOCOL:OPENAI_RESPONSES}
           base-url: ${VLLM_BASE_URL:http://localhost:8000/v1}
           api-key: ${VLLM_API_KEY:local-token}
           timeout: ${VLLM_TIMEOUT:5m}
-          strict-tool-schema: false
+          models:
+            - model-id: ${VLLM_MODEL:}
+              base-instructions: ${VLLM_BASE_INSTRUCTIONS:}
+              function-tools: true
 
     # 工作区根目录由控制面显式登记；模型只能选择逻辑标识和相对工作目录。
     workspace:
@@ -93,6 +127,7 @@ infinity:
         max-project-instruction-bytes: ${INFINITY_CONTEXT_MAX_PROJECT_INSTRUCTION_BYTES:32768}
         max-context-bytes: ${INFINITY_CONTEXT_MAX_BYTES:65536}
         max-file-read-bytes: ${INFINITY_CONTEXT_MAX_FILE_READ_BYTES:65536}
+        max-file-scan-bytes: ${INFINITY_CONTEXT_MAX_FILE_SCAN_BYTES:16777216}
         max-file-read-lines: ${INFINITY_CONTEXT_MAX_FILE_READ_LINES:400}
         max-list-entries: ${INFINITY_CONTEXT_MAX_LIST_ENTRIES:500}
         max-list-depth: ${INFINITY_CONTEXT_MAX_LIST_DEPTH:12}

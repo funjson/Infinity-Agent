@@ -3,10 +3,12 @@ package dev.infinityagent.controlplane.api;
 import dev.infinityagent.controlplane.application.AgentFacade;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.thread.AgentThread;
-import dev.infinityagent.runtime.api.RunTurnResult;
+import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -73,29 +75,19 @@ public class ThreadController {
     }
 
     /**
-     * 同步提交并等待一个 Agent Turn 到达持久化终态。
-     */
-    @PostMapping("/{threadId}/turns:run")
-    public RunTurnResult runTurn(
-            @PathVariable UUID threadId,
-            @Valid @RequestBody RunTurnRequest request
-    ) {
-        return facade.runTurn(threadId, request.message());
-    }
-    /**
      * 描述创建 Agent Thread 所需的模型供应商和模型标识。
      */
     public record CreateThreadRequest(
-            @NotBlank String providerId,
-            @NotBlank String modelId,
-            String workspaceId,
-            String workingDirectory
+            @NotBlank @Size(max = ModelRef.MAX_PROVIDER_ID_LENGTH) String providerId,
+            @NotBlank @Size(max = ModelRef.MAX_MODEL_ID_LENGTH) String modelId,
+            @Size(max = WorkspaceRef.MAX_WORKSPACE_ID_LENGTH) String workspaceId,
+            @Size(max = WorkspaceRef.MAX_WORKING_DIRECTORY_LENGTH) String workingDirectory
     ) {
     }
     /**
-     * 描述提交给 Agent Thread 的用户消息。
+     * 描述提交给 Agent Thread 的原始用户消息；正文限制由统一 {@code RunTurnCommand} 校验。
      */
-    public record RunTurnRequest(@NotBlank String message) {
+    public record RunTurnRequest(String message) {
     }
     /**
      * 描述一次输入提交对应的会话、轮次、任务和 START 或 STEER 处理方式。

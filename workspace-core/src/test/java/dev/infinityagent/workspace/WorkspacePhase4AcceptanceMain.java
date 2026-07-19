@@ -161,7 +161,13 @@ public final class WorkspacePhase4AcceptanceMain {
             Path outside = Files.createTempFile("infinity-agent-outside-", ".txt");
             try {
                 Files.writeString(outside, "外部内容", StandardCharsets.UTF_8);
-                Files.createSymbolicLink(fixture.root().resolve("link.txt"), outside);
+                try {
+                    Files.createSymbolicLink(fixture.root().resolve("link.txt"), outside);
+                } catch (java.nio.file.FileSystemException | UnsupportedOperationException unsupported) {
+                    // Windows 未启用开发者模式且当前进程没有创建链接权限时，操作系统本身
+                    // 已阻止该夹具。Linux/macOS 和具备权限的 Windows 环境仍执行真实断言。
+                    return;
+                }
                 expectAccessFailure(
                         WorkspaceAccessFailure.SYMBOLIC_LINK_DENIED,
                         () -> fixture.pathResolver().resolveFile(fixture.workspace(), "link.txt")
@@ -412,6 +418,7 @@ public final class WorkspacePhase4AcceptanceMain {
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                    clearWindowsReadOnly(file);
                     Files.deleteIfExists(file);
                     return FileVisitResult.CONTINUE;
                 }
@@ -445,6 +452,7 @@ public final class WorkspacePhase4AcceptanceMain {
                 instructionBytes,
                 contextBytes,
                 fileBytes,
+                16L * 1024L * 1024L,
                 fileLines,
                 listEntries,
                 listDepth,
@@ -579,6 +587,7 @@ public final class WorkspacePhase4AcceptanceMain {
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                    clearWindowsReadOnly(file);
                     Files.deleteIfExists(file);
                     return FileVisitResult.CONTINUE;
                 }
@@ -603,10 +612,24 @@ public final class WorkspacePhase4AcceptanceMain {
                 .directory(directory.toFile())
                 .redirectErrorStream(true)
                 .start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String output;
+        try (java.io.InputStream input = process.getInputStream()) {
+            output = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
         int exitCode = process.waitFor();
         if (exitCode != 0) {
             throw new IllegalStateException("Git 测试准备失败：" + output);
+        }
+    }
+
+    /**
+     * 清除 Git for Windows 可能施加给对象文件的只读属性，保证测试夹具可回收。
+     */
+    private static void clearWindowsReadOnly(Path file) {
+        try {
+            Files.setAttribute(file, "dos:readonly", false, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // 非 Windows 文件系统不支持 DOS 属性时直接按普通文件删除。
         }
     }
 }

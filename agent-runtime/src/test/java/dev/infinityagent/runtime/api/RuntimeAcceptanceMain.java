@@ -2,6 +2,8 @@ package dev.infinityagent.runtime.api;
 
 
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
+import dev.infinityagent.runtime.cancellation.TaskAbortReason;
+import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.harness.RegularSessionTask;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
@@ -15,6 +17,12 @@ import dev.infinityagent.runtime.step.WorldStateProvider;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
 import dev.infinityagent.runtime.store.InMemoryAgentStateStore;
+import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.ModelStepPreparation;
+import dev.infinityagent.runtime.store.TaskInterruptionOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionRequest;
+import dev.infinityagent.runtime.store.TranscriptWrite;
 import dev.infinityagent.runtime.submission.SubmissionDisposition;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import dev.infinityagent.runtime.support.Hashing;
@@ -40,10 +48,15 @@ import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.output.ModelStopReason;
 import dev.infinityagent.model.output.ModelTextOutput;
 import dev.infinityagent.model.output.ModelToolCallOutput;
+import dev.infinityagent.model.output.ModelProviderStateOutput;
 import dev.infinityagent.model.output.ModelUsage;
 import dev.infinityagent.model.message.DeveloperModelMessage;
 import dev.infinityagent.model.message.ToolResultMessage;
 import dev.infinityagent.model.message.UserModelMessage;
+import dev.infinityagent.model.info.ModelCapabilities;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.info.StaticModelInfoCatalog;
+import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.model.fake.gateway.ScriptedModelGateway;
 import dev.infinityagent.tool.AgentTool;
 import dev.infinityagent.tool.execution.ToolCall;
@@ -57,17 +70,21 @@ import dev.infinityagent.tool.execution.ToolResult;
 import dev.infinityagent.tool.definition.ToolRisk;
 import dev.infinityagent.tool.definition.ToolSideEffect;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -84,6 +101,14 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class RuntimeAcceptanceMain {
     private static final ModelRef MODEL = new ModelRef("fake", "runtime-harness");
+    private static final ModelInfo MODEL_INFO = new ModelInfo(
+            MODEL,
+            ModelProtocol.FAKE,
+            ModelCapabilities.compatibleDefault(),
+            "测试基础指令",
+            "default-v1",
+            "default-route-v1"
+    );
     private static final Clock CLOCK = Clock.systemUTC();
     private static int passed;
 
@@ -104,7 +129,10 @@ public final class RuntimeAcceptanceMain {
         run("幂等工具崩溃恢复", RuntimeAcceptanceMain::idempotentRecovery);
         run("非幂等恢复要求人工对账", RuntimeAcceptanceMain::nonIdempotentRecovery);
         run("工具目录漂移阻止旧步骤重放", RuntimeAcceptanceMain::catalogDriftRecovery);
+        run("世界状态漂移阻止未完成步骤重放", RuntimeAcceptanceMain::worldStateDriftRecovery);
         run("不可重试模型异常终结任务", RuntimeAcceptanceMain::nonRetryableModelFailure);
+        run("最大输出响应保留完成片段并禁止工具", RuntimeAcceptanceMain::maxOutputFailsWithoutTools);
+        run("失败响应保留完成片段并禁止工具", RuntimeAcceptanceMain::failedResponseFailsWithoutTools);
         run("幂等工具超时保持模型可见", RuntimeAcceptanceMain::toolTimeout);
         run("拒绝重复工具调用标识", RuntimeAcceptanceMain::duplicateToolCallIds);
         run("调度准入实施有界背压", RuntimeAcceptanceMain::schedulerBackpressure);
@@ -115,6 +143,7 @@ public final class RuntimeAcceptanceMain {
         run("强制取消只产生一个持久化终态", RuntimeAcceptanceMain::forcedCancellation);
         run("晚到工具成功不能覆盖未知结果", RuntimeAcceptanceMain::lateToolCompletionCannotOverwriteUnknown);
         run("跨实例提交注入活动轮次", RuntimeAcceptanceMain::crossInstanceSteering);
+        run("跨实例并发 START 竞争收敛为一次 Steer", RuntimeAcceptanceMain::concurrentStartBecomesSteer);
         run("租约持有者观察远端中断", RuntimeAcceptanceMain::remoteInterruption);
         run("中断期间重启补齐为已终止", RuntimeAcceptanceMain::restartDuringInterruption);
         run("步骤精确持久化世界状态分区", RuntimeAcceptanceMain::worldStateSnapshotPersistence);
@@ -176,8 +205,8 @@ public final class RuntimeAcceptanceMain {
                     .count();
             checkEquals(1L, retries, "retry event count");
             checkEquals(2, model.requests().size(), "model attempt count");
-            checkEquals(1, model.requests().get(0).attempt(), "first attempt");
-            checkEquals(2, model.requests().get(1).attempt(), "second attempt");
+            checkEquals(1, model.requests().get(0).modelAttempt(), "first model attempt");
+            checkEquals(2, model.requests().get(1).modelAttempt(), "second model attempt");
         }
     }
 
@@ -357,8 +386,11 @@ public final class RuntimeAcceptanceMain {
             checkEquals(TaskStatus.ABORTED, result.taskStatus(), "interrupted task status");
             check(result.interrupted(), "interrupted flag");
             boolean marker = fixture.store.listThreadTranscript(threadId).stream()
-                    .filter(entry -> entry.type() == TranscriptEntryType.DEVELOPER)
-                    .anyMatch(entry -> entry.content().contains("上一次执行已被中断"));
+                    .filter(entry -> entry.type() == TranscriptEntryType.CONTEXT)
+                    .anyMatch(entry -> entry.content().contains("<turn_aborted>")
+                            && entry.content().contains("用户主动中断")
+                            && entry.content().contains("可能仍在后台继续")
+                            && entry.content().contains("</turn_aborted>"));
             check(marker, "interruption marker was not persisted");
             checkEquals(
                     AgentItemType.TURN_INTERRUPTED,
@@ -496,6 +528,56 @@ public final class RuntimeAcceptanceMain {
         }
     }
 
+    /**
+     * 验证恢复未完成 Step 时使用该 Step 的持久化世界状态修订校验当前环境。
+     *
+     * <p>Task 创建时不再保存初始修订；只有已经进入模型采样并持久化的 Step 才形成
+     * 可用于工具重放的世界状态基线。</p>
+     */
+    private static void worldStateDriftRecovery() throws Exception {
+        AtomicReference<String> revision = new AtomicReference<>("rev-1");
+        AtomicInteger executions = new AtomicInteger();
+        AgentTool tool = new MutationTool(
+                "world_state_write",
+                executions,
+                ToolIdempotency.IDEMPOTENT
+        );
+        WorldStateProvider dynamicWorldState = ignored -> WorldStateSnapshot.stable(
+                revision.get()
+        );
+        ScriptedModelGateway model = new ScriptedModelGateway();
+        try (Fixture fixture = new Fixture(
+                model,
+                new ToolRegistry(List.of(tool)),
+                dynamicWorldState,
+                null
+        )) {
+            UUID threadId = fixture.createThread();
+            AbandonedTask abandoned = fixture.createAbandonedToolTask(
+                    threadId,
+                    tool,
+                    "world-state-call",
+                    "{}"
+            );
+            revision.set("rev-2");
+            List<TaskHandle> recovered = fixture.runtime.recoverAbandonedTasks();
+            checkEquals(1, recovered.size(), "world state drift task should enter harness");
+            RunTurnResult result = recovered.getFirst().completion().get(3, TimeUnit.SECONDS);
+
+            checkEquals(
+                    TaskStatus.RECONCILIATION_REQUIRED,
+                    result.taskStatus(),
+                    "world state drift recovery status"
+            );
+            checkEquals(0, executions.get(), "tool executed under a different world state");
+            checkEquals(
+                    TaskStatus.RECONCILIATION_REQUIRED,
+                    fixture.store.findTask(abandoned.task.id()).orElseThrow().status(),
+                    "durable world state drift status"
+            );
+        }
+    }
+
 
     private static void nonRetryableModelFailure() {
         ScriptedModelGateway model = new ScriptedModelGateway().enqueueFailure(
@@ -508,6 +590,90 @@ public final class RuntimeAcceptanceMain {
             checkEquals(TaskStatus.FAILED, result.taskStatus(), "model failure task status");
             checkEquals("MODEL_INVALID_REQUEST", result.errorCode(), "model failure code");
             checkEquals(1, model.requests().size(), "non-retryable model call count");
+        }
+    }
+
+    /** 验证达到输出上限时只持久化安全完成项，并以稳定错误码失败。 */
+    private static void maxOutputFailsWithoutTools() {
+        verifyTerminatedModelResponse(
+                ModelStopReason.MAX_OUTPUT,
+                "MODEL_MAX_OUTPUT_REACHED",
+                "模型输出达到上限，当前响应未完整结束"
+        );
+    }
+
+    /** 验证供应商失败终态不重试、不派发工具，并保留完成的诊断输出。 */
+    private static void failedResponseFailsWithoutTools() {
+        verifyTerminatedModelResponse(
+                ModelStopReason.FAILED,
+                "MODEL_RESPONSE_FAILED",
+                "模型供应商报告当前响应失败"
+        );
+    }
+
+    /**
+     * 复用同一场景验证两个非正常模型终态的 Runtime 不变量。
+     *
+     * <p>文本和 Provider State 属于已经完成的响应事实；工具调用则可能缺少完整参数，
+     * 必须被丢弃且不能跨过工具派发边界。</p>
+     */
+    private static void verifyTerminatedModelResponse(
+            ModelStopReason stopReason,
+            String expectedErrorCode,
+            String expectedSafeMessage
+    ) {
+        ScriptedModelGateway model = new ScriptedModelGateway().enqueueStep(new ModelStep(
+                List.of(
+                        new ModelTextOutput("已完成的部分文本"),
+                        new ModelProviderStateOutput(
+                                MODEL.providerId(),
+                                ModelProtocol.FAKE,
+                                "completed_state",
+                                "{\"state\":\"completed\"}",
+                                true
+                        ),
+                        new ModelToolCallOutput(
+                                "must-not-run",
+                                "echo",
+                                "{\"text\":\"unsafe\"}"
+                        )
+                ),
+                stopReason,
+                ModelUsage.unknown()
+        ));
+        try (Fixture fixture = new Fixture(model, List.of(new EchoTool()))) {
+            UUID threadId = fixture.createThread();
+            RunTurnResult result = fixture.runtime.runTurn(
+                    new RunTurnCommand(threadId, "验证模型非正常终态")
+            );
+
+            checkEquals(TaskStatus.FAILED, result.taskStatus(), "终止响应任务状态");
+            checkEquals(expectedErrorCode, result.errorCode(), "终止响应错误码");
+            checkEquals(1, model.requests().size(), "终止响应不得自动重新采样");
+            checkEquals(
+                    StepStatus.FAILED,
+                    fixture.store.listSteps(result.taskId()).getFirst().status(),
+                    "终止响应 Step 状态"
+            );
+            List<TranscriptEntry> taskTranscript = fixture.store.listTaskTranscript(result.taskId());
+            check(taskTranscript.stream().anyMatch(entry ->
+                    entry.type() == TranscriptEntryType.ASSISTANT_TEXT
+                            && "已完成的部分文本".equals(entry.content())),
+                    "已完成文本没有持久化");
+            check(taskTranscript.stream().anyMatch(entry ->
+                    entry.type() == TranscriptEntryType.PROVIDER_STATE
+                            && "{\"state\":\"completed\"}".equals(entry.content())),
+                    "已完成 Provider State 没有持久化");
+            check(taskTranscript.stream().noneMatch(entry ->
+                    entry.type() == TranscriptEntryType.ASSISTANT_TOOL_CALL),
+                    "非正常响应中的工具调用不应进入 Transcript");
+            check(fixture.store.listToolExecutions(result.taskId()).isEmpty(),
+                    "非正常响应中的工具不得派发");
+            check(fixture.store.listItems(threadId).stream()
+                            .filter(item -> item.type() == AgentItemType.ERROR)
+                            .anyMatch(item -> item.payload().contains(expectedErrorCode)
+                                    && item.payload().contains(expectedSafeMessage)),
+                    "稳定错误事件缺失或包含非安全说明");
         }
     }
 
@@ -697,12 +863,18 @@ public final class RuntimeAcceptanceMain {
             AgentTask task = fixture.runtime.createTask(
                     new RunTurnCommand(threadId, "claim abandoned task")
             );
-            fixture.store.compareAndSetTaskStatus(
+            check(fixture.store.startTaskAttempt(
                     task.id(),
+                    task.attempt(),
                     Set.of(TaskStatus.QUEUED),
-                    TaskStatus.RUNNING,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TASK_STARTED, "{}", CLOCK.instant()
+                    ),
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TURN_STARTED, "{}", CLOCK.instant()
+                    ),
                     CLOCK.instant()
-            );
+            ), "recovery candidate did not start");
 
             Instant now = CLOCK.instant();
             Instant expiresAt = now.plusSeconds(5);
@@ -711,7 +883,10 @@ public final class RuntimeAcceptanceMain {
                     task.attempt(),
                     "recovery-test-owner",
                     now,
-                    expiresAt
+                    expiresAt,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.RECOVERY_STARTED, "{}", now
+                    )
             ).orElseThrow();
 
             checkEquals(TaskStatus.RECOVERING, claimed.status(), "recovery claim status");
@@ -996,6 +1171,126 @@ public final class RuntimeAcceptanceMain {
         }
     }
 
+    /**
+     * 验证两个 JVM 视角同时判断“没有 Active Turn”时，Store 只允许一个 START 胜出，
+     * 竞争失败方依据显式活动槽位裁决重读并只投递一次 Steer。
+     */
+    private static void concurrentStartBecomesSteer() throws Exception {
+        InMemoryAgentStateStore durableStore = new InMemoryAgentStateStore();
+        CountDownLatch activeTaskCreationEntered = new CountDownLatch(2);
+        CountDownLatch firstSamplingEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstSampling = new CountDownLatch(1);
+        AtomicInteger modelCalls = new AtomicInteger();
+        ModelGateway model = (request, signal) -> {
+            if (modelCalls.getAndIncrement() == 0) {
+                firstSamplingEntered.countDown();
+                try {
+                    check(releaseFirstSampling.await(2, TimeUnit.SECONDS),
+                            "winner sampling was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("并发 START 测试等待被中断", interrupted);
+                }
+            }
+            return finalStep("concurrent submission completed");
+        };
+        AgentHarnessConfig config = new AgentHarnessConfig(
+                4, 1024, true, 0,
+                Duration.ofMillis(1), Duration.ofMillis(1),
+                Duration.ofMillis(100), Duration.ofMillis(500), 1, 8
+        );
+
+        AgentStateStore firstNodeStore = activeCreationBarrier(
+                durableStore,
+                activeTaskCreationEntered
+        );
+        AgentStateStore secondNodeStore = activeCreationBarrier(
+                durableStore,
+                activeTaskCreationEntered
+        );
+        try (Fixture firstNode = new Fixture(
+                    firstNodeStore, model, new ToolRegistry(List.of()),
+                    WorldStateProvider.fixed("rev-1"), config
+                );
+                Fixture secondNode = new Fixture(
+                    secondNodeStore, model, new ToolRegistry(List.of()),
+                    WorldStateProvider.fixed("rev-1"), config
+                );
+                ExecutorService submitters = Executors.newFixedThreadPool(2)) {
+            UUID threadId = UUID.randomUUID();
+            durableStore.createThread(threadId, MODEL, CLOCK.instant());
+            RunTurnCommand firstCommand = new RunTurnCommand(threadId, "first concurrent input");
+            RunTurnCommand secondCommand = new RunTurnCommand(threadId, "second concurrent input");
+
+            Future<SubmissionReceipt> firstReceipt = submitters.submit(
+                    () -> firstNode.runtime.submitTurn(firstCommand)
+            );
+            Future<SubmissionReceipt> secondReceipt = submitters.submit(
+                    () -> secondNode.runtime.submitTurn(secondCommand)
+            );
+            SubmissionReceipt left = firstReceipt.get(3, TimeUnit.SECONDS);
+            SubmissionReceipt right = secondReceipt.get(3, TimeUnit.SECONDS);
+
+            checkEquals(
+                    Set.of(SubmissionDisposition.STARTED, SubmissionDisposition.STEERED),
+                    Set.of(left.disposition(), right.disposition()),
+                    "concurrent submission dispositions"
+            );
+            checkEquals(left.taskId(), right.taskId(), "concurrent submissions targeted different tasks");
+            checkEquals(left.turnId(), right.turnId(), "concurrent submissions targeted different turns");
+            check(
+                    durableStore.findTask(firstCommand.taskId()).isPresent()
+                            ^ durableStore.findTask(secondCommand.taskId()).isPresent(),
+                    "exactly one provisional task must be persisted"
+            );
+            check(
+                    durableStore.findTurn(firstCommand.turnId()).isPresent()
+                            ^ durableStore.findTurn(secondCommand.turnId()).isPresent(),
+                    "exactly one provisional turn must be persisted"
+            );
+            checkEquals(1L, durableStore.listItems(threadId).stream()
+                    .filter(item -> item.type() == AgentItemType.TASK_QUEUED)
+                    .count(), "concurrent START created multiple queued tasks");
+
+            check(firstSamplingEntered.await(2, TimeUnit.SECONDS), "winner task did not sample");
+            releaseFirstSampling.countDown();
+            SubmissionReceipt started = left.disposition() == SubmissionDisposition.STARTED
+                    ? left : right;
+            started.taskHandle().completion().get(3, TimeUnit.SECONDS);
+        } finally {
+            releaseFirstSampling.countDown();
+        }
+    }
+
+    /**
+     * 创建只在 {@code createActiveTask} 前等待两个节点会合的 Store 代理。
+     *
+     * <p>代理不改变任何持久化语义，只稳定构造两个 Submission Loop 首次都读到空活动槽位的
+     * 竞态；委托实现抛出的显式异常会原样传播，不能被反射包装改变类型。</p>
+     */
+    private static AgentStateStore activeCreationBarrier(
+            AgentStateStore delegate,
+            CountDownLatch entered
+    ) {
+        return (AgentStateStore) Proxy.newProxyInstance(
+                AgentStateStore.class.getClassLoader(),
+                new Class<?>[]{AgentStateStore.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("createActiveTask")) {
+                        entered.countDown();
+                        if (!entered.await(2, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("两个节点没有同时进入 Active Turn 事务");
+                        }
+                    }
+                    try {
+                        return method.invoke(delegate, arguments);
+                    } catch (InvocationTargetException invocationFailure) {
+                        throw invocationFailure.getCause();
+                    }
+                }
+        );
+    }
+
     private static void remoteInterruption() throws Exception {
         InMemoryAgentStateStore shared = new InMemoryAgentStateStore();
         CountDownLatch entered = new CountDownLatch(1);
@@ -1058,14 +1353,35 @@ public final class RuntimeAcceptanceMain {
             AgentTask task = fixture.runtime.createTask(
                     new RunTurnCommand(threadId, "restart interruption")
             );
-            fixture.store.compareAndSetTaskStatus(
+            check(fixture.store.startTaskAttempt(
                     task.id(),
+                    task.attempt(),
                     Set.of(TaskStatus.QUEUED),
-                    TaskStatus.INTERRUPTING,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TASK_STARTED, "{}", CLOCK.instant()
+                    ),
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TURN_STARTED, "{}", CLOCK.instant()
+                    ),
                     CLOCK.instant()
+            ), "restart interruption task did not start");
+            checkEquals(
+                    TaskInterruptionOutcome.REQUESTED,
+                    fixture.store.requestTaskInterruption(new TaskInterruptionRequest(
+                            task.id(),
+                            task.attempt(),
+                            new ItemWrite(
+                                    UUID.randomUUID(),
+                                    AgentItemType.TASK_CANCELLATION_REQUESTED,
+                                    EventPayloads.cancellationRequested(
+                                            TaskAbortReason.USER_INTERRUPTED,
+                                            "ACCEPTANCE_TEST"
+                                    ),
+                                    CLOCK.instant()
+                            )
+                    )),
+                    "restart interruption request was not persisted"
             );
-            fixture.store.updateTurnStatus(task.turnId(), TurnStatus.RUNNING, CLOCK.instant());
-            fixture.store.updateThreadStatus(threadId, ThreadStatus.RUNNING, CLOCK.instant());
 
             checkEquals(0, fixture.runtime.recoverAbandonedTasks().size(),
                     "interrupting task must not be replayed");
@@ -1152,12 +1468,12 @@ public final class RuntimeAcceptanceMain {
                     return toolStep("read-1", "echo", "{\"text\":\"continue\"}");
                 })
                 .enqueue(request -> {
-                    List<DeveloperModelMessage> developerMessages = request.messages().stream()
-                            .filter(DeveloperModelMessage.class::isInstance)
-                            .map(DeveloperModelMessage.class::cast)
+                    List<UserModelMessage> contextualMessages = request.messages().stream()
+                            .filter(UserModelMessage.class::isInstance)
+                            .map(UserModelMessage.class::cast)
                             .toList();
-                    check(developerMessages.size() >= 2, "缺少世界状态差异消息");
-                    String latest = developerMessages.getLast().content();
+                    check(contextualMessages.size() >= 3, "缺少世界状态差异消息");
+                    String latest = contextualMessages.getLast().content();
                     check(latest.contains("git-status"), "变化分区未注入");
                     check(latest.contains("changes=1"), "变化内容未注入");
                     check(!latest.contains("安全边界保持不变"), "稳定分区不应重复注入");
@@ -1222,7 +1538,7 @@ public final class RuntimeAcceptanceMain {
     }
 
     private static final class Fixture implements AutoCloseable {
-        private final InMemoryAgentStateStore store;
+        private final AgentStateStore store;
         private final WorldStateProvider worldStateProvider;
         private final ToolCatalogProvider toolCatalogProvider;
         private final ExecutorService toolExecutor;
@@ -1256,7 +1572,7 @@ public final class RuntimeAcceptanceMain {
         }
 
         private Fixture(
-                InMemoryAgentStateStore store,
+                AgentStateStore store,
                 ModelGateway model,
                 List<? extends AgentTool> tools,
                 WorldStateProvider worldStateProvider,
@@ -1281,7 +1597,7 @@ public final class RuntimeAcceptanceMain {
         }
 
         private Fixture(
-                InMemoryAgentStateStore store,
+                AgentStateStore store,
                 ModelGateway model,
                 ToolCatalogProvider toolCatalogProvider,
                 WorldStateProvider worldStateProvider,
@@ -1298,7 +1614,7 @@ public final class RuntimeAcceptanceMain {
         }
 
         private Fixture(
-                InMemoryAgentStateStore store,
+                AgentStateStore store,
                 ModelGateway model,
                 ToolCatalogProvider toolCatalogProvider,
                 WorldStateProvider worldStateProvider,
@@ -1348,16 +1664,20 @@ public final class RuntimeAcceptanceMain {
                     toolExecutor,
                     CLOCK
             );
+            StaticModelInfoCatalog modelCatalog = new StaticModelInfoCatalog(Map.of(MODEL, MODEL_INFO));
             AgentHarness harness = new AgentHarness(
                     store,
                     stepContextFactory,
+                    modelCatalog,
                     modelRuntime,
                     toolRuntime,
                     CLOCK,
                     List.of(new RegularSessionTask())
             );
             this.scheduler = new AgentTaskScheduler(store, harness, CLOCK, config);
-            this.runtime = new AgentRuntime(store, scheduler, worldStateProvider, config, CLOCK);
+            this.runtime = new AgentRuntime(
+                    store, scheduler, modelCatalog, config, CLOCK
+            );
         }
 
         private UUID createThread() {
@@ -1374,18 +1694,23 @@ public final class RuntimeAcceptanceMain {
         ) {
             RunTurnCommand command = new RunTurnCommand(threadId, "recover abandoned tool");
             AgentTask task = runtime.createTask(command);
-            store.compareAndSetTaskStatus(
+            check(store.startTaskAttempt(
                     task.id(),
+                    task.attempt(),
                     Set.of(TaskStatus.QUEUED),
-                    TaskStatus.RUNNING,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TASK_STARTED, "{}", CLOCK.instant()
+                    ),
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.TURN_STARTED, "{}", CLOCK.instant()
+                    ),
                     CLOCK.instant()
-            );
-            store.updateTurnStatus(task.turnId(), TurnStatus.RUNNING, CLOCK.instant());
-            store.updateThreadStatus(task.threadId(), ThreadStatus.RUNNING, CLOCK.instant());
+            ), "abandoned tool task did not start");
             task = store.findTask(task.id()).orElseThrow();
             TurnContextSnapshot turn = TurnContextSnapshot.from(
                     task,
-                    store.findTurn(task.turnId()).orElseThrow()
+                    store.findTurn(task.turnId()).orElseThrow(),
+                    MODEL_INFO
             );
             StepContextSnapshot snapshot = stepContextFactory.capture(turn, 1, task.attempt());
             AgentStep step = new AgentStep(
@@ -1401,25 +1726,38 @@ public final class RuntimeAcceptanceMain {
                     CLOCK.instant(),
                     CLOCK.instant()
             );
-            store.insertStep(step);
-            store.appendTranscript(
-                    UUID.randomUUID(),
+            check(store.prepareModelStep(
                     task.threadId(),
                     task.turnId(),
                     task.id(),
-                    step.id(),
-                    TranscriptEntryType.ASSISTANT_TOOL_CALL,
-                    callId,
-                    tool.definition().name(),
-                    null,
-                    argumentsJson,
-                    CLOCK.instant()
-            );
+                    task.attempt(),
+                    new ModelStepPreparation(
+                            step,
+                            snapshot.worldState(),
+                            List.of(new TranscriptWrite(
+                                    UUID.randomUUID(),
+                                    TranscriptEntryType.ASSISTANT_TOOL_CALL,
+                                    callId,
+                                    tool.definition().name(),
+                                    null,
+                                    argumentsJson,
+                                    CLOCK.instant()
+                            )),
+                            List.of(new ItemWrite(
+                                    UUID.randomUUID(),
+                                    AgentItemType.STEP_STARTED,
+                                    "{}",
+                                    CLOCK.instant()
+                            )),
+                            CLOCK.instant()
+                    )
+            ), "abandoned tool step was not prepared atomically");
             store.insertToolExecution(new ToolExecutionRecord(
                     UUID.randomUUID(),
                     task.threadId(),
                     task.turnId(),
                     task.id(),
+                    task.attempt(),
                     step.id(),
                     0,
                     callId,

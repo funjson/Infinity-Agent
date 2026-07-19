@@ -23,6 +23,7 @@ public record WorldStateSnapshot(
         List<WorldStateSectionSnapshot> sections,
         String hash
 ) {
+    private static final String PROJECT_INSTRUCTIONS_SECTION = "project-instructions";
     /**
      * 校验工作区版本、分区唯一性和整体指纹。
      */
@@ -108,22 +109,25 @@ public record WorldStateSnapshot(
         }
 
         Map<String, WorldStateSectionSnapshot> previousById = index(previous.sections);
-        List<WorldStateSectionSnapshot> changed = new ArrayList<>();
         List<String> changedIds = new ArrayList<>();
+        StringBuilder context = new StringBuilder();
         for (WorldStateSectionSnapshot current : sections) {
             WorldStateSectionSnapshot old = previousById.remove(current.sectionId());
             if (old == null || !old.hash().equals(current.hash())) {
-                changed.add(current);
                 changedIds.add(current.sectionId());
+                if (old == null) {
+                    context.append(renderSection(current));
+                } else {
+                    // 历史中仍保留旧分区，因此修改不能只追加一份没有语义的当前文本。
+                    // Codex 的 World State renderer 会明确表达替换；这里采用完整分区替换语义。
+                    context.append(renderReplacement(current));
+                }
             }
         }
 
-        StringBuilder context = new StringBuilder(renderSections(changed));
         for (String removedId : previousById.keySet()) {
             changedIds.add(removedId);
-            context.append("<world-state-removed section=\"")
-                    .append(removedId)
-                    .append("\">该上下文分区已经失效，不得继续依赖旧内容。</world-state-removed>\n");
+            context.append(renderRemoval(removedId));
         }
         return new WorldStateDiff(
                 previous.hash,
@@ -169,16 +173,46 @@ public record WorldStateSnapshot(
     private static String renderSections(List<WorldStateSectionSnapshot> values) {
         StringBuilder output = new StringBuilder();
         for (WorldStateSectionSnapshot section : values) {
-            if (section.modelContext().isBlank()) {
-                continue;
-            }
-            output.append("<world-state section=\"")
-                    .append(section.sectionId())
-                    .append("\">\n")
-                    .append(section.modelContext().strip())
-                    .append("\n</world-state>\n");
+            output.append(renderSection(section));
         }
         return output.toString();
+    }
+
+    /**
+     * 渲染首次出现的完整世界状态分区。
+     */
+    private static String renderSection(WorldStateSectionSnapshot section) {
+        if (section.modelContext().isBlank()) {
+            return "";
+        }
+        return "<world-state section=\"" + section.sectionId() + "\">\n"
+                + section.modelContext().strip()
+                + "\n</world-state>\n";
+    }
+
+    /**
+     * 渲染已存在分区的完整替换，并针对项目指令给出 Codex 同语义的覆盖说明。
+     */
+    private static String renderReplacement(WorldStateSectionSnapshot section) {
+        String notice = PROJECT_INSTRUCTIONS_SECTION.equals(section.sectionId())
+                ? "以下项目指令替换此前提供的全部项目指令。"
+                : "该上下文分区完整替换此前提供的同名分区。";
+        return "<world-state-replacement section=\"" + section.sectionId() + "\">\n"
+                + notice + "\n\n"
+                + section.modelContext().strip()
+                + "\n</world-state-replacement>\n";
+    }
+
+    /**
+     * 渲染分区删除，使模型不会继续依赖仍保留在历史中的旧内容。
+     */
+    private static String renderRemoval(String sectionId) {
+        String notice = PROJECT_INSTRUCTIONS_SECTION.equals(sectionId)
+                ? "此前提供的项目指令不再适用。"
+                : "该上下文分区已经失效，不得继续依赖旧内容。";
+        return "<world-state-removed section=\"" + sectionId + "\">"
+                + notice
+                + "</world-state-removed>\n";
     }
 
     /**

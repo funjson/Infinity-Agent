@@ -2,16 +2,18 @@ package dev.infinityagent.controlplane.application;
 
 import dev.infinityagent.controlplane.api.error.TaskNotFoundException;
 import dev.infinityagent.controlplane.api.error.ThreadNotFoundException;
+import dev.infinityagent.controlplane.api.error.ModelNotRegisteredException;
 import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.model.info.ModelInfoCatalog;
+import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.api.RunTurnCommand;
-import dev.infinityagent.runtime.api.RunTurnResult;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
 import org.springframework.stereotype.Service;
@@ -29,14 +31,22 @@ public class AgentFacade {
     private final AgentStateStore stateStore;
     private final AgentRuntime agentRuntime;
     private final WorkspaceBindingService workspaceBindingService;
+    private final ModelInfoCatalog modelInfoCatalog;
     private final Clock clock;
     /**
-     * 创建控制面应用服务，并注入状态存储、Runtime 和统一时钟。
+     * 创建控制面应用服务，并注入状态存储、Runtime、精确模型目录和统一时钟。
+     *
+     * @param stateStore 持久化状态存储
+     * @param agentRuntime Agent Runtime 入口
+     * @param workspaceBindingService Thread 工作区绑定服务
+     * @param modelInfoCatalog 精确模型准入与能力目录
+     * @param clock 统一时钟
      */
     public AgentFacade(
             AgentStateStore stateStore,
             AgentRuntime agentRuntime,
             WorkspaceBindingService workspaceBindingService,
+            ModelInfoCatalog modelInfoCatalog,
             Clock clock
     ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
@@ -45,10 +55,15 @@ public class AgentFacade {
                 workspaceBindingService,
                 "workspaceBindingService must not be null"
         );
+        this.modelInfoCatalog = Objects.requireNonNull(modelInfoCatalog, "modelInfoCatalog 不能为空");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
     /**
      * 创建新的持久化 Agent Thread。
+     *
+     * @param providerId 模型供应商标识
+     * @param modelId 模型标识
+     * @return 使用默认工作区的新建 Thread
      */
     public AgentThread createThread(String providerId, String modelId) {
         return createThread(providerId, modelId, null, null);
@@ -69,11 +84,19 @@ public class AgentFacade {
             String workspaceId,
             String workingDirectory
     ) {
+        ModelRef modelRef = new ModelRef(providerId, modelId);
+        try {
+            // ModelProviderCatalog 只能用于展示可发现的供应商，不能成为授权来源。
+            // 精确模型校验必须在工作区解析和 Thread 持久化前完成，避免任何失败请求留下状态。
+            modelInfoCatalog.require(modelRef);
+        } catch (ModelException unknownModel) {
+            throw new ModelNotRegisteredException(modelRef, unknownModel);
+        }
         UUID threadId = UUID.randomUUID();
         WorkspaceRef workspaceRef = workspaceBindingService.bind(workspaceId, workingDirectory);
         return stateStore.createThread(
                 threadId,
-                new ModelRef(providerId, modelId),
+                modelRef,
                 workspaceRef,
                 clock.instant()
         );
@@ -101,17 +124,17 @@ public class AgentFacade {
     }
     /**
      * 向指定 Thread 提交用户输入；活动任务存在时可能转化为 Steer。
+     *
+     * @param threadId 目标 Thread 标识
+     * @param message 保持原始空白的用户输入
+     * @return STARTED 或 STEERED 的异步提交回执
      */
     public SubmissionReceipt submitTurn(UUID threadId, String message) {
+        // Start 与 Steer 必须共享同一个 RunTurnCommand 输入边界；先构造命令可以确保
+        // 超限或空白输入在读取 Thread、创建 Turn 或写入 Steer Inbox 之前稳定失败。
+        RunTurnCommand command = new RunTurnCommand(threadId, message);
         getThread(threadId);
-        return agentRuntime.submitTurn(new RunTurnCommand(threadId, message));
-    }
-    /**
-     * 同步提交并等待一个 Agent Turn 到达持久化终态。
-     */
-    public RunTurnResult runTurn(UUID threadId, String message) {
-        getThread(threadId);
-        return agentRuntime.runTurn(new RunTurnCommand(threadId, message));
+        return agentRuntime.submitTurn(command);
     }
     /**
      * 请求中断指定 Agent 任务。

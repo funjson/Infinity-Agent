@@ -22,3 +22,11 @@
 ## 4. 约束
 
 测试断言不得依赖随机模型行为。真实 Provider Adapter 上线前，必须先通过本模块驱动的 Runtime 验收集。
+
+## 5. 构建与测试
+
+`agent-runtime` 仅在测试类路径依赖本模块，生产依赖方向保持为 `agent-runtime → model-spi`，不存在 Runtime 与测试模型的生产循环依赖。Runtime 场景由 JUnit/Surefire 调用脚本模型，失败会传播给 Maven Reactor。
+
+```bash
+./mvnw -B -ntp -pl agent-runtime -am test
+```

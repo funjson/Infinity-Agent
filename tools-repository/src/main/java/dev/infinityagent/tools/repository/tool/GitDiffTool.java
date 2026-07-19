@@ -16,12 +16,12 @@ import java.time.Duration;
 import java.util.Objects;
 
 /**
- * 返回工作树或暂存区的有界统一差异。
+ * 返回经过逐路径安全过滤的工作树或暂存区有界统一差异。
  */
 public final class GitDiffTool implements AgentTool {
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             "git_diff",
-            "读取工作树或暂存区的统一 Git 差异，可限制到一个工作区相对路径。",
+            "读取工作树或暂存区的统一 Git 差异。返回前逐路径过滤敏感文件，可限制到一个工作区相对路径。",
             """
             {"type":"object","properties":{
               "staged":{"type":"boolean"},
@@ -61,6 +61,9 @@ public final class GitDiffTool implements AgentTool {
 
     /**
      * 解析暂存区和路径参数并执行固定 Git 差异查询。
+     *
+     * <p>path 为空不代表直接返回整仓库原始 Diff；底层服务仍会先读取 NUL 路径清单，
+     * 过滤敏感路径后再生成正文。</p>
      *
      * @param call 模型工具调用
      * @param context 工具执行上下文

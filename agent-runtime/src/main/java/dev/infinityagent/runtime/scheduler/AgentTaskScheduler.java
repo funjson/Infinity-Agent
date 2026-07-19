@@ -5,12 +5,17 @@ import dev.infinityagent.runtime.api.RunTurnResult;
 import dev.infinityagent.runtime.cancellation.CancellationTokenSource;
 import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
+import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.exception.TaskLeaseUnavailableException;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.TaskInterruptionOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionRequest;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.cancellation.CancellationRequestedException;
 import dev.infinityagent.domain.task.TaskStatus;
+import dev.infinityagent.domain.transcript.AgentItemType;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -19,7 +24,6 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,12 +44,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class AgentTaskScheduler implements AutoCloseable {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(AgentTaskScheduler.class);
-    private static final Set<TaskStatus> INTERRUPTIBLE = Set.of(
-            TaskStatus.CREATED,
-            TaskStatus.QUEUED,
-            TaskStatus.RUNNING,
-            TaskStatus.RECOVERING
-    );
 
     private final AgentStateStore stateStore;
     private final AgentHarness harness;
@@ -180,6 +178,7 @@ public final class AgentTaskScheduler implements AutoCloseable {
             // 本地内存去重只能约束当前 JVM；跨节点唯一执行权由持久化 Lease 决定。
             boolean leased = stateStore.tryAcquireTaskLease(
                     task.id(),
+                    task.attempt(),
                     schedulerId,
                     now,
                     leaseExpiresAt(now)
@@ -204,7 +203,7 @@ public final class AgentTaskScheduler implements AutoCloseable {
                 running.heartbeat = scheduleHeartbeat(running);
                 running.future = taskExecutor.submit(() -> startAndExecute(running));
             } catch (RuntimeException rejected) {
-                cleanupRejectedAdmission(running);
+                cleanupRejectedAdmission(running, rejected);
                 throw rejected;
             }
 
@@ -231,8 +230,9 @@ public final class AgentTaskScheduler implements AutoCloseable {
     /**
      * 请求中断指定执行单元。
      *
-     * <p>本节点持有任务时采用“持久化 INTERRUPTING → 协作式取消 → 超时强制终止”；
-     * 非 Lease Owner 只写持久化中断状态，由真正执行节点的心跳观察并执行本地取消。</p>
+     * <p>本节点持有任务时采用“原子持久化 INTERRUPTING 与取消请求 Item → 协作式取消 →
+     * 超时强制终止”；非 Lease Owner 提交相同原子命令，由真正执行节点的心跳观察状态并
+     * 执行本地取消。重复请求保持幂等，不会追加第二条审计事实。</p>
      *
      * @param taskId 任务标识
      * @param reason 中断原因
@@ -243,22 +243,19 @@ public final class AgentTaskScheduler implements AutoCloseable {
         Objects.requireNonNull(reason, "reason must not be null");
         RunningTask running = runningByTask.get(taskId);
         if (running == null) {
-            // 当前节点不是 Lease Owner 时只持久化 INTERRUPTING。真正的执行节点会在
-            // 心跳中观察到该状态，再把它转换成本地取消信号。
+            // 当前节点不是 Lease Owner 时原子持久化 INTERRUPTING 与取消审计事实。
+            // 真正的执行节点会在心跳中观察到该状态，再把它转换成本地取消信号。
             AgentTask task = stateStore.findTask(taskId).orElse(null);
             if (task == null || task.status().isTerminal()) {
                 return false;
             }
-            if (task.status() == TaskStatus.INTERRUPTING) {
-                return true;
-            }
-            boolean marked = stateStore.compareAndSetTaskStatus(
-                    taskId,
-                    INTERRUPTIBLE,
-                    TaskStatus.INTERRUPTING,
+            TaskInterruptionOutcome outcome = persistInterruptionRequest(
+                    task,
+                    reason,
+                    "REMOTE_CONTROL_PLANE",
                     clock.instant()
             );
-            if (marked) {
+            if (outcome == TaskInterruptionOutcome.REQUESTED) {
                 LOGGER.warn(
                         "infinity.agent.task.remote_cancellation_requested",
                         task.threadId(),
@@ -267,25 +264,27 @@ public final class AgentTaskScheduler implements AutoCloseable {
                         "reason=" + reason.name()
                 );
             }
-            return marked;
+            return outcome != TaskInterruptionOutcome.LOST_RACE;
         }
 
-        // 本地任务先写 durable INTERRUPTING，再触发进程内令牌。即使此节点随后崩溃，
-        // 恢复扫描仍能识别未完成的中断请求。
-        stateStore.compareAndSetTaskStatus(
-                taskId,
-                INTERRUPTIBLE,
-                TaskStatus.INTERRUPTING,
+        // 本地任务先原子写入 durable INTERRUPTING 与审计 Item，再触发进程内令牌。
+        // 即使此节点随后崩溃，恢复扫描也不会观察到缺少取消事实的半完成状态。
+        TaskInterruptionOutcome outcome = persistInterruptionRequest(
+                running.task,
+                reason,
+                "LOCAL_SCHEDULER",
                 clock.instant()
         );
         running.cancellation.cancel(reason);
-        LOGGER.warn(
-                "infinity.agent.task.cancellation_requested",
-                running.task.threadId(),
-                running.task.turnId(),
-                running.task.id(),
-                "reason=" + reason.name()
-        );
+        if (outcome == TaskInterruptionOutcome.REQUESTED) {
+            LOGGER.warn(
+                    "infinity.agent.task.cancellation_requested",
+                    running.task.threadId(),
+                    running.task.turnId(),
+                    running.task.id(),
+                    "reason=" + reason.name()
+            );
+        }
 
         try {
             // 先给予 SessionTask 和 Tool 协作式清理窗口；超时后再取消 Future 并由
@@ -398,10 +397,24 @@ public final class AgentTaskScheduler implements AutoCloseable {
 
             result = harness.execute(running.task.id(), running.cancellation);
         } catch (CancellationRequestedException cancelled) {
-            result = harness.forceAbort(
-                    running.task.id(),
-                    running.cancellation.reason().orElse(TaskAbortReason.USER_INTERRUPTED)
-            );
+            try {
+                result = harness.forceAbort(
+                        running.task.id(),
+                        running.cancellation.reason().orElse(TaskAbortReason.USER_INTERRUPTED)
+                );
+            } catch (Throwable abortFailure) {
+                // 协作式取消已经被 SessionTask 观察，但 Harness 终态事务仍可能因数据库
+                // 故障失败。此时必须把真实异常交给 completion，不能落入 result/failure
+                // 均为空的模糊状态，也不能阻止 finally 回收本地调度资源。
+                failure = abortFailure;
+                LOGGER.error(
+                        "infinity.agent.task.abort_finalization_failed",
+                        running.task.threadId(),
+                        running.task.turnId(),
+                        running.task.id(),
+                        abortFailure
+                );
+            }
         } catch (Throwable unexpected) {
             failure = unexpected;
             LOGGER.error(
@@ -441,48 +454,126 @@ public final class AgentTaskScheduler implements AutoCloseable {
     private ScheduledFuture<?> scheduleHeartbeat(RunningTask running) {
         long intervalMillis = Math.max(leaseDuration.toMillis() / 3L, 100L);
         return heartbeatExecutor.scheduleAtFixedRate(() -> {
-            if (running.finished.get()) {
-                return;
+            try {
+                heartbeat(running);
+            } catch (RuntimeException heartbeatFailure) {
+                // ScheduledExecutorService 会在周期任务抛异常后永久停止后续调度。
+                // 续租状态未知时本节点不能继续产生副作用，因此按失去租约触发取消升级。
+                handleHeartbeatFailure(running, heartbeatFailure);
             }
-            Instant now = clock.instant();
-            if (observeDurableTerminalOrInterruption(running, now)) {
-                return;
-            }
-            // 先读取 durable 终态/中断，再续租，避免已经被其他控制面中断的任务
-            // 因本节点持续续租而永远无法进入终结流程。
-            boolean renewed = stateStore.renewTaskLease(
-                    running.task.id(),
-                    schedulerId,
-                    now,
-                    leaseExpiresAt(now)
-            );
-            if (renewed) {
-                return;
-            }
-            stateStore.compareAndSetTaskStatus(
-                    running.task.id(),
-                    INTERRUPTIBLE,
-                    TaskStatus.INTERRUPTING,
+        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 执行一次持久化状态观察和任务租约续期。
+     *
+     * @param running 当前节点持有的任务
+     */
+    private void heartbeat(RunningTask running) {
+        if (running.finished.get()) {
+            return;
+        }
+        Instant now = clock.instant();
+        if (observeDurableTerminalOrInterruption(running, now)) {
+            return;
+        }
+        // 先读取 durable 终态/中断，再续租，避免已经被其他控制面中断的任务
+        // 因本节点持续续租而永远无法进入终结流程。
+        boolean renewed = stateStore.renewTaskLease(
+                running.task.id(),
+                running.task.attempt(),
+                schedulerId,
+                now,
+                leaseExpiresAt(now)
+        );
+        if (renewed) {
+            return;
+        }
+        requestLeaseLostCancellation(running, now, "LEASE_RENEWAL_REJECTED");
+    }
+
+    /**
+     * 把心跳存储异常转换为租约不确定状态，并停止当前节点继续执行任务。
+     *
+     * @param running 当前节点持有的任务
+     * @param heartbeatFailure 心跳读写持久化状态时发生的异常
+     */
+    private void handleHeartbeatFailure(RunningTask running, RuntimeException heartbeatFailure) {
+        if (running.finished.get() || running.cancellation.isCancellationRequested()) {
+            return;
+        }
+        LOGGER.error(
+                "infinity.agent.task.heartbeat_failed",
+                running.task.threadId(),
+                running.task.turnId(),
+                running.task.id(),
+                heartbeatFailure
+        );
+        requestLeaseLostCancellation(running, clock.instant(), "HEARTBEAT_STORE_FAILURE");
+    }
+
+    /**
+     * 请求租约丢失取消，并在宽限期后升级为强制中断。
+     */
+    private void requestLeaseLostCancellation(RunningTask running, Instant now, String cause) {
+        if (!running.leaseLossEscalationStarted.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            persistInterruptionRequest(
+                    running.task,
+                    TaskAbortReason.LEASE_LOST,
+                    "LEASE_MONITOR",
                     now
             );
-            running.cancellation.cancel(TaskAbortReason.LEASE_LOST);
-            LOGGER.warn(
-                    "infinity.agent.task.lease_lost",
-                    running.task.threadId(),
-                    running.task.turnId(),
-                    running.task.id(),
-                    "schedulerId=" + schedulerId
-            );
-            heartbeatExecutor.schedule(
-                    () -> {
-                        if (!running.finished.get()) {
-                            forceAbort(running, TaskAbortReason.LEASE_LOST);
-                        }
-                    },
-                    gracefulCancellationTimeout.toMillis(),
-                    TimeUnit.MILLISECONDS
-            );
-        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            // 数据库故障时可能无法原子写入中断状态与审计事实，但本地仍必须立即停止副作用。
+            // 后续恢复由 attempt fencing 和过期 Lease 阻止旧执行者覆盖新执行者。
+        }
+        running.cancellation.cancel(TaskAbortReason.LEASE_LOST);
+        LOGGER.warn(
+                "infinity.agent.task.lease_lost",
+                running.task.threadId(),
+                running.task.turnId(),
+                running.task.id(),
+                "schedulerId=" + schedulerId + " cause=" + cause
+        );
+        heartbeatExecutor.schedule(
+                () -> {
+                    if (!running.finished.get()) {
+                        forceAbort(running, TaskAbortReason.LEASE_LOST);
+                    }
+                },
+                gracefulCancellationTimeout.toMillis(),
+                TimeUnit.MILLISECONDS
+        );
+    }
+
+    /**
+     * 通过 Store 的统一原子入口记录中断状态与取消请求审计事实。
+     *
+     * @param task 中断目标任务快照
+     * @param reason 稳定中断原因
+     * @param source 不包含用户数据的稳定请求来源
+     * @param now 请求时间
+     * @return Store 对首次、重复或失去裁决权的判断
+     */
+    private TaskInterruptionOutcome persistInterruptionRequest(
+            AgentTask task,
+            TaskAbortReason reason,
+            String source,
+            Instant now
+    ) {
+        return stateStore.requestTaskInterruption(new TaskInterruptionRequest(
+                task.id(),
+                task.attempt(),
+                new ItemWrite(
+                        UUID.randomUUID(),
+                        AgentItemType.TASK_CANCELLATION_REQUESTED,
+                        EventPayloads.cancellationRequested(reason, source),
+                        now
+                )
+        ));
     }
 
     /**
@@ -531,33 +622,68 @@ public final class AgentTaskScheduler implements AutoCloseable {
      *
      * @param running 尚未进入稳定执行态的本地任务
      */
-    private void cleanupRejectedAdmission(RunningTask running) {
+    private void cleanupRejectedAdmission(RunningTask running, RuntimeException admissionFailure) {
+        // 执行器尚未接管任务，但心跳可能已经启动；先关闭本地生命周期可以阻止
+        // 并发心跳在回滚期间继续续租或触发中断升级。
+        running.finished.set(true);
         if (running.heartbeat != null) {
             running.heartbeat.cancel(false);
         }
-        runningByTask.remove(running.task.id(), running);
-        runningByThread.remove(running.task.threadId(), running.task.id());
-        if (running.leaseAcquired) {
-            stateStore.releaseTaskLease(running.task.id(), schedulerId, clock.instant());
-            running.leaseAcquired = false;
+        try {
+            // Lease 释放属于尽力清理：失败时由持久化到期时间重新开放所有权。它不能
+            // 阻断 JVM 内 map、准入槽位和 completion 的清理，否则一次数据库故障会
+            // 永久耗尽本节点容量。
+            releaseLeaseBestEffort(
+                    running,
+                    "infinity.agent.task.admission_lease_release_failed"
+            );
+        } finally {
+            runningByTask.remove(running.task.id(), running);
+            runningByThread.remove(running.task.threadId(), running.task.id());
+            admissionSlots.release();
+            running.completion.completeExceptionally(admissionFailure);
         }
-        admissionSlots.release();
     }
 
     /**
      * 中断本地执行线程，并委托 Harness 以 CAS 方式写入稳定终态。
+     *
+     * <p>即使 Harness 因数据库故障无法持久化中断终态，也必须取消执行 Future 并
+     * 完成本地资源回收。该失败通过 completion 暴露，持久化状态由 Lease 到期后的
+     * 恢复流程重新裁决。</p>
      */
     private void forceAbort(RunningTask running, TaskAbortReason reason) {
-        Future<?> future = running.future;
-        if (future != null) {
-            future.cancel(true);
+        RunTurnResult forced = null;
+        Throwable failure = null;
+        try {
+            // 先让 Harness 关闭 Tool Dispatch Boundary 并持久化 RUNNING → UNKNOWN，
+            // 再中断执行线程，防止晚到成功抢先覆盖工具账本终态。
+            forced = harness.forceAbort(running.task.id(), reason);
+        } catch (Throwable abortFailure) {
+            failure = abortFailure;
+            LOGGER.error(
+                    "infinity.agent.task.abort_finalization_failed",
+                    running.task.threadId(),
+                    running.task.turnId(),
+                    running.task.id(),
+                    abortFailure
+            );
+        } finally {
+            // Future 取消与本地 finish 不能依赖 Harness 成功。否则持久化服务短暂失败
+            // 会让不合作的模型或工具线程继续运行，并泄漏本地并发槽位和活动任务映射。
+            Future<?> future = running.future;
+            if (future != null) {
+                future.cancel(true);
+            }
+            finish(running, forced, failure);
         }
-        RunTurnResult forced = harness.forceAbort(running.task.id(), reason);
-        finish(running, forced, null);
     }
 
     /**
-     * 在暴露完成结果前释放任务所有权，消除“任务已完成但仍显示活动”的竞态窗口。
+     * 在暴露完成结果前清理本地任务所有权，消除“任务已完成但仍显示活动”的竞态窗口。
+     *
+     * <p>持久化 Lease 释放失败不会覆盖 Harness 已经写入的业务终态，也不会改变
+     * completion 的成功或失败结果；过期 Lease 由恢复扫描按持久化状态处理。</p>
      */
     private void finish(RunningTask running, RunTurnResult result, Throwable failure) {
         if (!running.finished.compareAndSet(false, true)) {
@@ -566,22 +692,61 @@ public final class AgentTaskScheduler implements AutoCloseable {
         if (running.heartbeat != null) {
             running.heartbeat.cancel(false);
         }
-        if (running.leaseAcquired) {
-            stateStore.releaseTaskLease(running.task.id(), schedulerId, clock.instant());
-        }
-        synchronized (admissionLock) {
-            runningByTask.remove(running.task.id(), running);
-            runningByThread.remove(running.task.threadId(), running.task.id());
-        }
-        if (running.capacityAcquired) {
-            executionCapacity.release();
-        }
-        admissionSlots.release();
+        try {
+            releaseLeaseBestEffort(
+                    running,
+                    "infinity.agent.task.completion_lease_release_failed"
+            );
+        } finally {
+            // 本地资源清理不依赖数据库可用性。completion 最后完成，保证调用方观察到
+            // 结果时活动映射和并发槽位已经释放。
+            synchronized (admissionLock) {
+                runningByTask.remove(running.task.id(), running);
+                runningByThread.remove(running.task.threadId(), running.task.id());
+            }
+            if (running.capacityAcquired) {
+                executionCapacity.release();
+            }
+            admissionSlots.release();
 
-        if (failure == null) {
-            running.completion.complete(Objects.requireNonNull(result, "result must not be null"));
-        } else {
-            running.completion.completeExceptionally(failure);
+            if (failure == null) {
+                running.completion.complete(Objects.requireNonNull(result, "result must not be null"));
+            } else {
+                running.completion.completeExceptionally(failure);
+            }
+        }
+    }
+
+    /**
+     * 尝试释放当前调度器持有的持久化 Lease，并把失败降级为可观测事件。
+     *
+     * <p>该方法只清理所有权元数据，不修改 Task、Turn 或 Thread 业务终态。释放失败时
+     * 保留数据库中的 Lease 到期时间，由恢复扫描在到期后重新裁决，调用方仍须继续
+     * 清理 JVM 内资源。</p>
+     *
+     * @param running 当前调度器持有的本地任务
+     * @param failureEvent Lease 释放失败时使用的结构化事件名
+     */
+    private void releaseLeaseBestEffort(RunningTask running, String failureEvent) {
+        if (!running.leaseAcquired) {
+            return;
+        }
+        try {
+            stateStore.releaseTaskLease(
+                    running.task.id(), running.task.attempt(), schedulerId, clock.instant()
+            );
+        } catch (RuntimeException releaseFailure) {
+            LOGGER.error(
+                    failureEvent,
+                    running.task.threadId(),
+                    running.task.turnId(),
+                    running.task.id(),
+                    releaseFailure
+            );
+        } finally {
+            // 标记只描述当前 JVM 是否还应再次尝试释放；数据库中未释放的 Lease 仍按
+            // 自身 expires_at 到期，不能因本地重复清理而覆盖业务终态。
+            running.leaseAcquired = false;
         }
     }
 
@@ -658,6 +823,7 @@ public final class AgentTaskScheduler implements AutoCloseable {
         private final CompletableFuture<RunTurnResult> completion;
         private final TaskHandle handle;
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final AtomicBoolean leaseLossEscalationStarted = new AtomicBoolean();
         private volatile Future<?> future;
         private volatile ScheduledFuture<?> heartbeat;
         private volatile boolean capacityAcquired;

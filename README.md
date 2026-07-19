@@ -45,7 +45,7 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 ```text
 control-plane
   ├── agent-runtime
-  ├── model-fake / model-openai
+  ├── model-openai
   ├── workspace-core / tools-repository
   └── store-mysql
 
@@ -71,7 +71,11 @@ agent-runtime
 - DeepSeek、GLM、Kimi 等兼容服务使用 `OpenAiChatCompletionsModelGateway`；
 - `RoutingModelGateway` 按 Thread 的 `providerId` 选择具体协议；
 - SDK 内置重试关闭，由 Agent Runtime 统一执行重试、退避和审计；
+- Responses reasoning 与显式开启的 Chat `reasoning_content` 作为 Provider State 有序持久化和回放；
 - API Key 不进入日志、Transcript 或异常摘要。
+
+当前模型网关是同步协议基线，尚未实现流式文本或 Tool Arguments 增量事件；
+`model-fake` 只用于测试，不会在生产控制面中充当无配置回退。
 
 详细范围和验收标准见 [阶段三验收文档](docs/PHASE-3-ACCEPTANCE.md)。
 
@@ -118,59 +122,38 @@ SessionSubmissionLoop
                  下一 Step 或终结
 ```
 
-详细设计见 [agent-runtime/README.md](agent-runtime/README.md) 和 [Codex Runtime 对齐分析](docs/CODEX-RUNTIME-ALIGNMENT.md)。
+详细设计见 [agent-runtime/README.md](agent-runtime/README.md)、
+[Codex Runtime 对齐分析](docs/CODEX-RUNTIME-ALIGNMENT.md) 与
+[S4.1 Codex 参考语义映射](docs/S4-1-CODEX-SEMANTICS-MAPPING.md)。
 
-## 阶段四离线验收
+## S4.1 真实工程验收
 
-当前环境不需要 Maven Central、Docker、MySQL 或真实模型即可执行核心门禁：
+S4.1 不扩展产品能力，而是把 Codex 的单 Active Turn、SessionTask 终结和中断恢复语义落实为可验证的 Java/MySQL 一致性边界：
 
-```bash
-./scripts/verify-s4.sh
+- `createActiveTask` 在一个事务中创建 Turn、Task、生命周期 Item 和 `active_task_id`；
+- Task 创建不预捕获动态 Workspace Revision；首个 `prepareModelStep` 才原子写入实际 Step、World State、`CONTEXT → USER`，保持 Codex 的首次采样顺序；
+- Task attempt 作为 Transcript、Item、Step、Tool 与 Lease 的 fencing token，模型供应商重试使用独立 model attempt；
+- Steer 使用持久化 `PENDING → CLAIMED → APPLIED` 收件箱，并在成功终结前再次检查；
+- `finalizeTask` 原子收口 Task、Turn、Thread 与终态 Item，同时释放 Active Turn 槽位；
+- MySQL Lease 与周期恢复扫描是 Infinity 多进程部署适配，不描述成 Codex 本地 Runtime 的原生组件。
+
+S4.1 已删除伪造第三方 API 的离线编译桩。正式入口只执行源码规范检查、中文 Javadoc 检查和真实 Maven `clean verify`：
+
+```text
+Windows：powershell -ExecutionPolicy Bypass -File scripts/verify-s4.ps1
+Linux/macOS：bash scripts/verify-s4.sh
 ```
 
-门禁包含：
+原有 Runtime、Context Harness、Workspace 和 Repository Tool 场景已经接入 JUnit/Surefire；任一断言失败都会使 Maven Reactor 失败。详细规则见 [S4.1 工程构建与验收门禁](docs/S4-1-BUILD-ACCEPTANCE.md)。
 
-1. Maven POM 和模块 README 检查；
-2. Spring Boot 4/Jackson 3 import 检查；
-3. 基于 JDK 语法树的中文 Javadoc 门禁，覆盖所有命名类型、显式构造器和方法；
-4. 模板化注释、无意义复述注释和英文孤立注释检查；
-5. 禁止 `System.out`、`System.err`、`System.getLogger` 和业务模块直接使用 `LoggerFactory`；
-6. Java 21 `-Xlint:all -Werror` 核心编译；
-7. 27 项 Runtime/Harness 回归验收；
-8. 5 项 Context Harness 快照与恢复验收；
-9. 24 项工作区、项目指令、文件、Git 与上下文验收；
-10. 6 个仓库只读工具元数据与契约验收；
-11. MySQL 工作区字段与 Context Snapshot Migration 离线契约验收；
-12. Spring、JDBC、Jackson 外部 API 编译桩下的全量主源码编译；
-13. JUnit、MockMvc、Flyway 和 Testcontainers 编译桩下的全量测试源码编译。
-
-## 当前交付环境验证状态
-
-| 验收项 | 结果 |
-|---|---|
-| 阶段四源码策略门禁 | 通过 |
-| JDK 语法树中文 Javadoc 门禁 | 通过 |
-| Java 21 核心模块离线编译 | 通过 |
-| Runtime/Harness 回归测试 | 27/27 通过 |
-| Context Harness 验收 | 5/5 通过 |
-| 工作区与仓库只读验收 | 24/24 通过 |
-| 仓库只读工具契约验收 | 6/6 通过 |
-| MySQL Context Migration 离线契约 | 通过 |
-| Store 与控制面全量主源码离线编译 | 通过 |
-| 全部测试源码离线编译 | 通过 |
-| Maven 真实依赖构建 | 未执行；当前环境无法解析 `dlcdn.apache.org` |
-| Docker/MySQL/Testcontainers | 未执行；当前环境未安装 Docker |
-
-离线编译用于验证包路径、Java 语法、模块引用和关键外部 API 签名；测试源码离线编译同样只验证编译契约，不执行 JUnit、MockMvc、MySQL 或 Testcontainers，因此不能替代真实运行验收。阶段四的完整门禁输出与环境限制分别见 `docs/S4-VERIFICATION-RESULT.txt`、`docs/S4-MAVEN-ENVIRONMENT.txt` 和 `docs/S4-DOCKER-ENVIRONMENT.txt`。
-
-## Maven 与 MySQL 验收
+MySQL Testcontainers 需要显式启用，并与默认构建结果分别报告：
 
 ```bash
 # 全量 Maven 测试
-./mvnw clean verify
+./mvnw -B -ntp clean verify
 
 # MySQL Testcontainers 集成测试
-RUN_MYSQL_TESTS=true ./mvnw -pl store-mysql -am verify
+RUN_MYSQL_TESTS=true ./mvnw -B -ntp -pl store-mysql -am verify
 
 # 启动 MySQL
 docker compose up -d mysql
@@ -182,6 +165,9 @@ docker compose up -d mysql
 ## 文档
 
 - [阶段四交付清单](DELIVERY-S4.md)
+- [S4.1 工程构建与验收门禁](docs/S4-1-BUILD-ACCEPTANCE.md)
+- [S4.1 Codex 参考语义与 Infinity 映射](docs/S4-1-CODEX-SEMANTICS-MAPPING.md)
+- [S4.1 验收交接记录](docs/S4-1-VERIFICATION-RESULT.md)
 - [阶段四验收标准](docs/PHASE-4-ACCEPTANCE.md)
 - [阶段四变更记录](docs/CHANGELOG-S4.md)
 - [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)

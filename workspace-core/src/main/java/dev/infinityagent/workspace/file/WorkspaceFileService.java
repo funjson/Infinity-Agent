@@ -1,5 +1,7 @@
 package dev.infinityagent.workspace.file;
 
+import com.google.re2j.Pattern;
+import com.google.re2j.PatternSyntaxException;
 import dev.infinityagent.workspace.config.WorkspaceLimits;
 import dev.infinityagent.workspace.context.Utf8Text;
 import dev.infinityagent.workspace.model.WorkspaceDescriptor;
@@ -9,7 +11,9 @@ import dev.infinityagent.workspace.path.WorkspaceAccessException;
 import dev.infinityagent.workspace.path.WorkspaceAccessFailure;
 import dev.infinityagent.workspace.path.WorkspacePathResolver;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
@@ -24,8 +28,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * 提供受工作区边界、二进制识别和结果预算保护的只读文件能力。
@@ -152,63 +154,28 @@ public final class WorkspaceFileService {
             int requestedStartLine,
             int requestedEndLine
     ) {
-        Path file = pathResolver.resolveFile(workspace, path);
         int startLine = Math.max(1, requestedStartLine);
-        int maximumEnd = startLine + limits.maxFileReadLines() - 1;
+        // 模型可以提交 Integer.MAX_VALUE 级别的起始行号；先提升到 long 计算，
+        // 避免行窗口上界溢出为负数后改变原有范围语义。
+        long calculatedEnd = (long) startLine + limits.maxFileReadLines() - 1L;
+        int maximumEnd = (int) Math.min(Integer.MAX_VALUE, calculatedEnd);
         int endLine = requestedEndLine < startLine
                 ? maximumEnd
                 : Math.min(requestedEndLine, maximumEnd);
-        int probeBytes = limits.maxFileReadBytes() > Integer.MAX_VALUE - 4
-                ? Integer.MAX_VALUE
-                : limits.maxFileReadBytes() + 4;
-        byte[] prefix = readPrefix(file, probeBytes);
-        boolean truncatedByBytes = prefix.length > limits.maxFileReadBytes();
-        String text = Utf8Text.decodePrefix(
-                prefix,
-                limits.maxFileReadBytes(),
-                pathResolver.toToolRelativeDisplay(workspace, file)
-        );
-        byte[] usable = text.getBytes(StandardCharsets.UTF_8);
-        if (binaryFileDetector.containsNullByte(usable)) {
-            throw new WorkspaceAccessException(
-                    WorkspaceAccessFailure.BINARY_FILE_DENIED,
-                    "不允许把二进制文件注入模型上下文"
+        try (WorkspacePathResolver.OpenedWorkspaceFile opened =
+                     pathResolver.openFile(workspace, path)) {
+            String displayPath = pathResolver.toToolRelativeDisplay(workspace, opened.path());
+            return readLineWindow(
+                    new BufferedInputStream(opened.input()),
+                    displayPath,
+                    startLine,
+                    endLine,
+                    limits.maxFileReadBytes(),
+                    limits.maxFileScanBytes()
             );
-        }
-        List<String> lines = new ArrayList<>();
-        int currentLine = 0;
-        int actualEnd = startLine - 1;
-        boolean truncatedByLines = false;
-        try (BufferedReader reader = new BufferedReader(
-                new java.io.InputStreamReader(
-                        new java.io.ByteArrayInputStream(usable),
-                        StandardCharsets.UTF_8
-                )
-        )) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                currentLine++;
-                if (currentLine < startLine) {
-                    continue;
-                }
-                if (currentLine > endLine) {
-                    truncatedByLines = true;
-                    break;
-                }
-                lines.add(String.format("%6d | %s", currentLine, boundLine(line)));
-                actualEnd = currentLine;
-            }
         } catch (IOException failure) {
             throw ioFailure("读取工作区文件失败", failure);
         }
-        return new FileReadResult(
-                pathResolver.toToolRelativeDisplay(workspace, file),
-                startLine,
-                actualEnd,
-                lines,
-                truncatedByBytes,
-                truncatedByLines
-        );
     }
 
     /**
@@ -269,12 +236,23 @@ public final class WorkspaceFileService {
                     if (attributes.size() > limits.maxSearchFileBytes()) {
                         return FileVisitResult.CONTINUE;
                     }
-                    int size = Math.toIntExact(Math.min(attributes.size(), Integer.MAX_VALUE));
-                    byte[] bytes = readPrefix(file, size);
+                    byte[] bytes = readSearchFile(workspace, file);
+                    if (bytes == null) {
+                        return FileVisitResult.CONTINUE;
+                    }
                     if (binaryFileDetector.isBinary(bytes)) {
                         return FileVisitResult.CONTINUE;
                     }
-                    searchFile(workspace, file, bytes, pattern, hits, maxResults, truncated);
+                    searchFile(
+                            workspace,
+                            file,
+                            bytes,
+                            pattern,
+                            hits,
+                            maxResults,
+                            truncated,
+                            cancellationCheck
+                    );
                     return truncated.get() ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
                 }
             });
@@ -294,7 +272,8 @@ public final class WorkspaceFileService {
             Pattern pattern,
             List<TextSearchHit> hits,
             int maxResults,
-            AtomicBoolean truncated
+            AtomicBoolean truncated,
+            Runnable cancellationCheck
     ) {
         try (BufferedReader reader = new BufferedReader(new java.io.InputStreamReader(
                 new java.io.ByteArrayInputStream(bytes),
@@ -303,6 +282,7 @@ public final class WorkspaceFileService {
             int lineNumber = 0;
             String line;
             while ((line = reader.readLine()) != null) {
+                cancellationCheck.run();
                 lineNumber++;
                 if (!pattern.matcher(line).find()) {
                     continue;
@@ -325,27 +305,176 @@ public final class WorkspaceFileService {
     /**
      * 按大小上限读取文件前缀，并统一转换输入输出异常。
      */
-    private static byte[] readPrefix(Path file, int maximumBytes) {
-        try (java.io.InputStream input = Files.newInputStream(file)) {
-            return input.readNBytes(maximumBytes);
+    private byte[] readSearchFile(WorkspaceDescriptor workspace, Path file) {
+        int maximum = limits.maxSearchFileBytes() >= Integer.MAX_VALUE - 1L
+                ? Integer.MAX_VALUE - 1
+                : Math.toIntExact(limits.maxSearchFileBytes());
+        try (WorkspacePathResolver.OpenedWorkspaceFile opened =
+                     pathResolver.openDiscoveredFile(workspace, file)) {
+            byte[] bytes = opened.input().readNBytes(maximum + 1);
+            return bytes.length > maximum ? null : bytes;
         } catch (IOException failure) {
             throw ioFailure("读取文件字节失败", failure);
         }
     }
 
     /**
-     * 根据大小写和正则选项编译搜索表达式。
+     * 根据大小写和正则选项编译线性时间搜索表达式。
+     *
+     * <p>模型提供的表达式使用 RE2/J，而不是可能发生灾难性回溯的 JDK 正则引擎。
+     * 不支持反向引用和环视等非 RE2 语法时返回参数错误，避免单行匹配长期占用 CPU。</p>
      */
     private static Pattern compilePattern(TextSearchRequest request) {
         String expression = request.regularExpression()
                 ? request.query()
                 : Pattern.quote(request.query());
-        int flags = request.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+        int flags = request.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
         try {
             return Pattern.compile(expression, flags);
         } catch (PatternSyntaxException invalidPattern) {
             throw new IllegalArgumentException("正则表达式非法：" + invalidPattern.getDescription());
         }
+    }
+
+    /**
+     * 在扫描预算内从文件开头定位目标行，并只把请求窗口计入输出字节预算。
+     *
+     * <p>旧实现先截取文件头部再解析行号，无法读取大文件后部。这里流式扫描行边界，
+     * 因而可以读取超过单次输出预算之后的行，同时仍受独立扫描字节上限保护。</p>
+     */
+    private static FileReadResult readLineWindow(
+            java.io.InputStream input,
+            String displayPath,
+            int startLine,
+            int endLine,
+            int outputByteBudget,
+            long scanByteBudget
+    ) throws IOException {
+        List<String> lines = new ArrayList<>();
+        ByteArrayOutputStream lineBytes = new ByteArrayOutputStream();
+        long scannedBytes = 0L;
+        int lineNumber = 0;
+        int actualEnd = startLine - 1;
+        int outputBytes = 0;
+        boolean truncatedByBytes = false;
+        boolean truncatedByLines = false;
+        boolean truncatedByScan = false;
+        while (true) {
+            if (scannedBytes >= scanByteBudget) {
+                truncatedByScan = input.read() >= 0;
+                break;
+            }
+            int value = input.read();
+            if (value < 0) {
+                if (lineBytes.size() > 0) {
+                    lineNumber++;
+                    LineAppendResult append = appendRequestedLine(
+                            lineBytes,
+                            lineNumber,
+                            startLine,
+                            endLine,
+                            lines,
+                            outputByteBudget - outputBytes,
+                            displayPath
+                    );
+                    outputBytes += append.bytes();
+                    actualEnd = append.appended() ? lineNumber : actualEnd;
+                    truncatedByBytes = append.truncated();
+                    truncatedByLines = append.afterRequestedRange();
+                }
+                break;
+            }
+            scannedBytes++;
+            if (value == 0) {
+                throw new WorkspaceAccessException(
+                        WorkspaceAccessFailure.BINARY_FILE_DENIED,
+                        "不允许把二进制文件注入模型上下文"
+                );
+            }
+            if (value != '\n') {
+                lineBytes.write(value);
+                continue;
+            }
+            lineNumber++;
+            LineAppendResult append = appendRequestedLine(
+                    lineBytes,
+                    lineNumber,
+                    startLine,
+                    endLine,
+                    lines,
+                    outputByteBudget - outputBytes,
+                    displayPath
+            );
+            lineBytes.reset();
+            outputBytes += append.bytes();
+            actualEnd = append.appended() ? lineNumber : actualEnd;
+            if (append.truncated()) {
+                truncatedByBytes = true;
+                break;
+            }
+            if (append.afterRequestedRange()) {
+                truncatedByLines = true;
+                break;
+            }
+        }
+        return new FileReadResult(
+                displayPath,
+                startLine,
+                actualEnd,
+                lines,
+                truncatedByBytes,
+                truncatedByLines,
+                truncatedByScan
+        );
+    }
+
+    /**
+     * 严格解码一行，并在该行位于请求窗口时按剩余输出预算追加。
+     */
+    private static LineAppendResult appendRequestedLine(
+            ByteArrayOutputStream lineBytes,
+            int lineNumber,
+            int startLine,
+            int endLine,
+            List<String> lines,
+            int remainingBytes,
+            String displayPath
+    ) {
+        byte[] raw = lineBytes.toByteArray();
+        int length = raw.length;
+        if (length > 0 && raw[length - 1] == '\r') {
+            length--;
+        }
+        String line = Utf8Text.decodeStrict(
+                java.util.Arrays.copyOf(raw, length),
+                displayPath
+        );
+        if (lineNumber < startLine) {
+            return new LineAppendResult(false, false, false, 0);
+        }
+        if (lineNumber > endLine) {
+            return new LineAppendResult(false, false, true, 0);
+        }
+        String visibleLine = boundLine(line);
+        if (remainingBytes < 1 && !visibleLine.isEmpty()) {
+            return new LineAppendResult(false, true, false, 0);
+        }
+        Utf8Text.BoundedText bounded = visibleLine.isEmpty()
+                ? new Utf8Text.BoundedText("", 0, false)
+                : Utf8Text.bound(visibleLine, remainingBytes);
+        lines.add(String.format("%6d | %s", lineNumber, bounded.text()));
+        return new LineAppendResult(true, bounded.truncated(), false, bounded.byteLength());
+    }
+
+    /**
+     * 保存单行追加对输出预算和行范围的影响。
+     */
+    private record LineAppendResult(
+            boolean appended,
+            boolean truncated,
+            boolean afterRequestedRange,
+            int bytes
+    ) {
     }
 
     /**

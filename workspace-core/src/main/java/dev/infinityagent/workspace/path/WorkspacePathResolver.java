@@ -4,9 +4,12 @@ package dev.infinityagent.workspace.path;
 import dev.infinityagent.workspace.model.WorkspaceDescriptor;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 
 /**
@@ -47,6 +50,52 @@ public final class WorkspacePathResolver {
             );
         }
         return candidate;
+    }
+
+    /**
+     * 校验并打开模型指定的普通文件，最终路径使用 {@code NOFOLLOW_LINKS} 打开。
+     *
+     * <p>路径校验和文件打开无法由标准 Java API 合并成操作系统级 {@code openat} 调用，
+     * 因此这里在打开前后比较文件标识并再次检查符号链接段，尽量关闭检查与使用之间的
+     * 竞态窗口。真正的不可信写入仍需由后续操作系统沙箱隔离。</p>
+     *
+     * @param workspace 工作区描述
+     * @param input 模型提供的相对文件路径
+     * @return 已打开且需要调用方关闭的只读文件句柄
+     */
+    public OpenedWorkspaceFile openFile(WorkspaceDescriptor workspace, String input) {
+        return openVerifiedFile(workspace, resolveFile(workspace, input));
+    }
+
+    /**
+     * 打开由安全遍历发现的普通文件，并重新执行边界、策略和符号链接校验。
+     *
+     * @param workspace 工作区描述
+     * @param discoveredPath 遍历得到的绝对文件路径
+     * @return 已打开且需要调用方关闭的只读文件句柄
+     */
+    public OpenedWorkspaceFile openDiscoveredFile(
+            WorkspaceDescriptor workspace,
+            Path discoveredPath
+    ) {
+        Objects.requireNonNull(workspace, "workspace 不能为空");
+        Objects.requireNonNull(discoveredPath, "discoveredPath 不能为空");
+        Path candidate = discoveredPath.toAbsolutePath().normalize();
+        if (!candidate.startsWith(workspace.currentDirectory())) {
+            throw new WorkspaceAccessException(
+                    WorkspaceAccessFailure.PATH_OUTSIDE_WORKSPACE,
+                    "遍历文件超出当前工作目录边界"
+            );
+        }
+        validateBoundaryAndPolicy(workspace, candidate);
+        rejectExistingSymbolicSegments(workspace.root(), candidate);
+        if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+            throw new WorkspaceAccessException(
+                    WorkspaceAccessFailure.NOT_A_FILE,
+                    "遍历目标不是普通文件"
+            );
+        }
+        return openVerifiedFile(workspace, candidate);
     }
 
     /**
@@ -268,6 +317,129 @@ public final class WorkspacePathResolver {
             if (!Files.exists(cursor, LinkOption.NOFOLLOW_LINKS)) {
                 break;
             }
+        }
+    }
+
+    /**
+     * 使用不跟随最终符号链接的选项打开文件，并比较打开前后的文件身份。
+     */
+    private OpenedWorkspaceFile openVerifiedFile(
+            WorkspaceDescriptor workspace,
+            Path candidate
+    ) {
+        InputStream input = null;
+        try {
+            BasicFileAttributes before = Files.readAttributes(
+                    candidate,
+                    BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS
+            );
+            input = Files.newInputStream(
+                    candidate,
+                    StandardOpenOption.READ,
+                    LinkOption.NOFOLLOW_LINKS
+            );
+
+            // 文件句柄打开后再次检查每一级目录和最终文件身份。攻击者即使在首次校验后
+            // 替换路径，也不能把一个不同的最终文件静默交给模型上下文。
+            rejectExistingSymbolicSegments(workspace.root(), candidate);
+            BasicFileAttributes after = Files.readAttributes(
+                    candidate,
+                    BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS
+            );
+            if (!sameFileIdentity(before, after)) {
+                throw new WorkspaceAccessException(
+                        WorkspaceAccessFailure.IO_ERROR,
+                        "文件在安全校验期间发生变化"
+                );
+            }
+            return new OpenedWorkspaceFile(candidate, input);
+        } catch (IOException failure) {
+            closeAfterOpenFailure(input);
+            throw new WorkspaceAccessException(
+                    WorkspaceAccessFailure.IO_ERROR,
+                    "安全打开文件失败：" + failure.getClass().getSimpleName(),
+                    failure
+            );
+        } catch (RuntimeException failure) {
+            closeAfterOpenFailure(input);
+            throw failure;
+        }
+    }
+
+    /**
+     * 比较文件系统提供的稳定文件键；文件键不可用时退化为大小和修改时间比较。
+     */
+    private static boolean sameFileIdentity(
+            BasicFileAttributes before,
+            BasicFileAttributes after
+    ) {
+        if (!before.isRegularFile() || !after.isRegularFile()) {
+            return false;
+        }
+        if (before.fileKey() != null && after.fileKey() != null) {
+            return before.fileKey().equals(after.fileKey());
+        }
+        return before.size() == after.size()
+                && before.lastModifiedTime().equals(after.lastModifiedTime());
+    }
+
+    /**
+     * 在打开流程失败时关闭已经创建的句柄，同时保留原始安全异常。
+     */
+    private static void closeAfterOpenFailure(InputStream input) {
+        if (input == null) {
+            return;
+        }
+        try {
+            input.close();
+        } catch (IOException ignored) {
+            // 原始校验失败决定拒绝语义，关闭失败不应替换主异常。
+        }
+    }
+
+    /**
+     * 保存已完成边界复验的文件路径和打开句柄。
+     *
+     * <p>该对象只在工作区基础设施内部传递；绝对路径不会渲染给模型或写入日志。</p>
+     */
+    public static final class OpenedWorkspaceFile implements AutoCloseable {
+        private final Path path;
+        private final InputStream input;
+
+        /**
+         * 创建已校验文件句柄。
+         */
+        private OpenedWorkspaceFile(Path path, InputStream input) {
+            this.path = Objects.requireNonNull(path, "path 不能为空");
+            this.input = Objects.requireNonNull(input, "input 不能为空");
+        }
+
+        /**
+         * 返回仅供内部生成逻辑路径使用的真实路径。
+         *
+         * @return 已打开文件路径
+         */
+        public Path path() {
+            return path;
+        }
+
+        /**
+         * 返回打开后完成身份复验的只读输入流。
+         *
+         * @return 只读输入流
+         */
+        public InputStream input() {
+            return input;
+        }
+
+        /**
+         * 关闭底层文件句柄。
+         */
+        @Override
+        public void close() throws IOException {
+            input.close();
         }
     }
 

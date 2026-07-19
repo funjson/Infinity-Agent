@@ -35,8 +35,13 @@
     <properties>
         <java.version>21</java.version>
         <maven.compiler.release>21</maven.compiler.release>
-        <openai-java.version>4.44.0</openai-java.version>
+        <!-- 版本必须来自 OpenAI 官方已发布版本，禁止使用尚未进入 Maven Central 的预发布坐标。 -->
+        <openai-java.version>4.43.0</openai-java.version>
+        <!-- RE2J 是 Infinity Agent 的 Java 正则安全适配，不代表 Codex 原生依赖。 -->
+        <re2j.version>1.8</re2j.version>
         <testcontainers.version>2.0.5</testcontainers.version>
+        <maven-enforcer-plugin.version>3.6.2</maven-enforcer-plugin.version>
+        <surefire.fail-if-no-tests>true</surefire.fail-if-no-tests>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>
@@ -49,6 +54,11 @@
                 <version>${openai-java.version}</version>
             </dependency>
             <dependency>
+                <groupId>com.google.re2j</groupId>
+                <artifactId>re2j</artifactId>
+                <version>${re2j.version}</version>
+            </dependency>
+            <dependency>
                 <groupId>org.testcontainers</groupId>
                 <artifactId>testcontainers-bom</artifactId>
                 <version>${testcontainers.version}</version>
@@ -59,6 +69,43 @@
     </dependencyManagement>
 
     <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>${maven-enforcer-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>enforce-build-baseline</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <!-- Java 21 是当前工程经过验证的唯一运行基线。 -->
+                                <requireJavaVersion>
+                                    <version>[21,22)</version>
+                                </requireJavaVersion>
+                                <!-- Maven Wrapper 固定为 3.9.16，本规则同时阻止过旧的系统 Maven。 -->
+                                <requireMavenVersion>
+                                    <version>[3.9.6,)</version>
+                                </requireMavenVersion>
+                                <banDuplicatePomDependencyVersions/>
+                                <dependencyConvergence/>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+            </plugin>
+        </plugins>
         <pluginManagement>
             <plugins>
                 <plugin>
@@ -77,6 +124,8 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <configuration>
                         <useModulePath>false</useModulePath>
+                        <!-- 除显式声明为纯契约模块的子模块外，存在测试源码的模块必须被 Surefire 发现。 -->
+                        <failIfNoTests>${surefire.fail-if-no-tests}</failIfNoTests>
                     </configuration>
                 </plugin>
             </plugins>

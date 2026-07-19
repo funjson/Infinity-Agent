@@ -9,7 +9,9 @@ import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.model.TaskModelSnapshot;
 import dev.infinityagent.domain.task.QueuedInput;
+import dev.infinityagent.domain.task.InputStatus;
 import dev.infinityagent.domain.task.StepStatus;
 import dev.infinityagent.domain.task.TaskKind;
 import dev.infinityagent.domain.task.TaskStatus;
@@ -18,9 +20,22 @@ import dev.infinityagent.domain.tool.ToolExecutionRecord;
 import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
+import dev.infinityagent.domain.transcript.ProviderStateRef;
 import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.ActiveTaskCreation;
+import dev.infinityagent.runtime.store.ActiveTaskConflictException;
+import dev.infinityagent.runtime.store.FinalResponseFinalization;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.ModelOutputBatch;
+import dev.infinityagent.runtime.store.ModelResponseFailureFinalization;
+import dev.infinityagent.runtime.store.ModelStepPreparation;
+import dev.infinityagent.runtime.store.TaskFinalization;
+import dev.infinityagent.runtime.store.TaskFinalizationOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionRequest;
+import dev.infinityagent.runtime.store.TranscriptWrite;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
 import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
@@ -50,6 +65,13 @@ import java.util.UUID;
  */
 public final class MySqlAgentStateStore implements AgentStateStore {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(MySqlAgentStateStore.class);
+    private static final Set<TaskStatus> INTERRUPTIBLE_TASK_STATUSES = Set.of(
+            TaskStatus.CREATED,
+            TaskStatus.QUEUED,
+            TaskStatus.RUNNING,
+            TaskStatus.RECOVERING,
+            TaskStatus.WAITING_APPROVAL
+    );
 
     private static final RowMapper<AgentThread> THREAD_MAPPER = (rs, rowNum) -> new AgentThread(
             uuid(rs, "id"),
@@ -78,12 +100,21 @@ public final class MySqlAgentStateStore implements AgentStateStore {
             uuid(rs, "turn_id"),
             TaskKind.valueOf(rs.getString("task_kind")),
             TaskStatus.valueOf(rs.getString("status")),
-            new ModelRef(rs.getString("provider_id"), rs.getString("model_id")),
+            new TaskModelSnapshot(
+                    new ModelRef(rs.getString("provider_id"), rs.getString("model_id")),
+                    rs.getString("model_protocol"),
+                    rs.getString("model_base_instructions"),
+                    rs.getBoolean("model_function_tools"),
+                    rs.getBoolean("model_parallel_tool_calls"),
+                    rs.getBoolean("model_strict_tool_schema"),
+                    rs.getBoolean("model_reasoning_state_replay"),
+                    rs.getString("model_protocol_profile_fingerprint"),
+                    rs.getString("model_provider_route_fingerprint")
+            ),
             rs.getInt("max_steps"),
             rs.getInt("max_output_tokens"),
             rs.getBoolean("parallel_tool_calls"),
             rs.getString("configuration_fingerprint"),
-            rs.getString("initial_workspace_revision"),
             rs.getInt("attempt"),
             rs.getInt("last_completed_step"),
             rs.getString("lease_owner"),
@@ -116,6 +147,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     rs.getString("call_id"),
                     rs.getString("tool_name"),
                     nullableBoolean(rs, "success"),
+                    providerState(rs),
                     rs.getString("content"),
                     instant(rs, "created_at")
             );
@@ -125,6 +157,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     uuid(rs, "thread_id"),
                     uuid(rs, "turn_id"),
                     uuid(rs, "task_id"),
+                    rs.getInt("task_attempt"),
                     uuid(rs, "step_id"),
                     rs.getInt("call_index"),
                     rs.getString("call_id"),
@@ -148,9 +181,14 @@ public final class MySqlAgentStateStore implements AgentStateStore {
             rs.getLong("sequence_no"),
             uuid(rs, "public_id"),
             uuid(rs, "thread_id"),
-            nullableUuid(rs, "target_turn_id"),
+            uuid(rs, "target_turn_id"),
+            uuid(rs, "target_task_id"),
+            rs.getInt("task_attempt"),
             rs.getString("content"),
             rs.getBoolean("trigger_turn"),
+            InputStatus.valueOf(rs.getString("processing_status")),
+            nullableInstant(rs, "claimed_at"),
+            nullableInstant(rs, "applied_at"),
             instant(rs, "created_at")
     );
     private static final RowMapper<AgentItem> ITEM_MAPPER = (rs, rowNum) -> new AgentItem(
@@ -222,54 +260,6 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         ));
     }
     /**
-     * 更新指定对象的持久化状态。
-     */
-    @Override
-    public void updateThreadStatus(UUID threadId, ThreadStatus status, Instant now) {
-        requireSingleRow(jdbcTemplate.update(
-                """
-                UPDATE agent_thread
-                SET status = ?, version = version + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                status.name(),
-                timestamp(now),
-                threadId.toString()
-        ), "thread", threadId);
-    }
-    /**
-     * 创建新的领域对象并持久化其初始状态。
-     */
-    @Override
-    public AgentTurn createTurn(UUID turnId, UUID threadId, String userInput, Instant now) {
-        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
-            lockThread(threadId);
-            Long current = jdbcTemplate.queryForObject(
-                    "SELECT COALESCE(MAX(sequence_no), 0) FROM agent_turn WHERE thread_id = ?",
-                    Long.class,
-                    threadId.toString()
-            );
-            long sequence = (current == null ? 0L : current) + 1L;
-            jdbcTemplate.update(
-                    """
-                    INSERT INTO agent_turn(
-                        id, thread_id, sequence_no, status, user_input, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    turnId.toString(),
-                    threadId.toString(),
-                    sequence,
-                    TurnStatus.CREATED.name(),
-                    userInput,
-                    timestamp(now),
-                    timestamp(now)
-            );
-            return new AgentTurn(
-                    turnId, threadId, sequence, TurnStatus.CREATED, userInput, now, now
-            );
-        }), "create turn");
-    }
-    /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
      */
     @Override
@@ -284,32 +274,21 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 turnId.toString()
         ));
     }
-    /**
-     * 更新指定对象的持久化状态。
-     */
-    @Override
-    public void updateTurnStatus(UUID turnId, TurnStatus status, Instant now) {
-        requireSingleRow(jdbcTemplate.update(
-                "UPDATE agent_turn SET status = ?, updated_at = ? WHERE id = ?",
-                status.name(),
-                timestamp(now),
-                turnId.toString()
-        ), "turn", turnId);
-    }
-    /**
-     * 插入新的持久化记录，并返回数据库中的稳定表示。
-     */
-    @Override
-    public AgentTask insertTask(AgentTask task) {
+    /** 在已建立外层事务边界后插入新的 Task 聚合。 */
+    private AgentTask insertTaskInternal(AgentTask task) {
         jdbcTemplate.update(
                 """
                 INSERT INTO agent_task(
                     id, thread_id, turn_id, task_kind, status, provider_id, model_id,
+                    model_protocol, model_base_instructions,
+                    model_function_tools, model_parallel_tool_calls,
+                    model_strict_tool_schema, model_reasoning_state_replay,
+                    model_protocol_profile_fingerprint, model_provider_route_fingerprint,
                     max_steps, max_output_tokens, parallel_tool_calls,
-                    configuration_fingerprint, initial_workspace_revision,
+                    configuration_fingerprint,
                     attempt, last_completed_step, lease_owner, lease_expires_at,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 task.id().toString(),
                 task.threadId().toString(),
@@ -318,11 +297,18 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 task.status().name(),
                 task.modelRef().providerId(),
                 task.modelRef().modelId(),
+                task.modelSnapshot().protocolName(),
+                task.modelSnapshot().baseInstructions(),
+                task.modelSnapshot().functionTools(),
+                task.modelSnapshot().parallelToolCalls(),
+                task.modelSnapshot().strictToolSchema(),
+                task.modelSnapshot().reasoningStateReplay(),
+                task.modelSnapshot().protocolProfileFingerprint(),
+                task.modelSnapshot().providerRouteFingerprint(),
                 task.maxSteps(),
                 task.maxOutputTokens(),
                 task.parallelToolCalls(),
                 task.configurationFingerprint(),
-                task.initialWorkspaceRevision(),
                 task.attempt(),
                 task.lastCompletedStep(),
                 task.leaseOwner(),
@@ -331,6 +317,74 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 timestamp(task.updatedAt())
         );
         return task;
+    }
+
+    /**
+     * 在 Thread 行锁内创建唯一活动 Turn、Task 和初始生命周期事件。
+     *
+     * <p>{@code agent_thread.active_task_id} 是跨 JVM 的 Active Turn 槽位。活动任务判断、
+     * Turn 序号分配、Task 插入和初始生命周期 Item 均在同一事务提交，任何一步失败都会整体回滚。
+     * 首条模型可见历史由真实采样 Step 通过 {@code prepareModelStep} 写入，避免任务创建阶段
+     * 预先捕获尚未实际使用的世界状态。
+     * 槽位已占用属于正常并发裁决，使用 {@link ActiveTaskConflictException} 明确返回；
+     * 其他数据库异常保持原类型。</p>
+     */
+    @Override
+    public AgentTask createActiveTask(ActiveTaskCreation creation) {
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = creation.task();
+            lockThread(task.threadId());
+            String activeTaskId = jdbcTemplate.queryForObject(
+                    "SELECT active_task_id FROM agent_thread WHERE id = ?",
+                    String.class,
+                    task.threadId().toString()
+            );
+            Optional<AgentTask> active = findActiveTaskForThread(task.threadId());
+            if (activeTaskId != null || active.isPresent()) {
+                // 行锁内观察到活动槽位占用属于正常并发裁决。使用明确异常类型返回，
+                // 不能让上层解析 MySQL/约束异常文本来决定是否转为 Steer。
+                UUID winnerTaskId = activeTaskId == null
+                        ? active.orElseThrow().id()
+                        : UUID.fromString(activeTaskId);
+                throw new ActiveTaskConflictException(task.threadId(), winnerTaskId);
+            }
+
+            Long current = jdbcTemplate.queryForObject(
+                    "SELECT COALESCE(MAX(sequence_no), 0) FROM agent_turn WHERE thread_id = ?",
+                    Long.class,
+                    task.threadId().toString()
+            );
+            long turnSequence = (current == null ? 0L : current) + 1L;
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO agent_turn(
+                        id, thread_id, sequence_no, status, user_input, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    task.turnId().toString(),
+                    task.threadId().toString(),
+                    turnSequence,
+                    TurnStatus.QUEUED.name(),
+                    creation.userInput(),
+                    timestamp(creation.createdAt()),
+                    timestamp(creation.createdAt())
+            );
+            insertTaskInternal(task);
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET active_task_id = ?, version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id IS NULL
+                    """,
+                    task.id().toString(),
+                    timestamp(creation.createdAt()),
+                    task.threadId().toString()
+            ), "thread active task", task.threadId());
+
+            insertItem(task, null, task.attempt(), creation.userMessageItem());
+            insertItem(task, null, task.attempt(), creation.taskQueuedItem());
+            return task;
+        }), "create active task");
     }
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
@@ -363,43 +417,12 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         return active.stream().findFirst();
     }
     /**
-     * 保存对象当前状态，并保留调用方提供的并发约束。
-     */
-    @Override
-    public void saveTask(AgentTask task) {
-        requireSingleRow(jdbcTemplate.update(
-                """
-                UPDATE agent_task
-                SET task_kind = ?, status = ?, provider_id = ?, model_id = ?,
-                    max_steps = ?, max_output_tokens = ?, parallel_tool_calls = ?,
-                    configuration_fingerprint = ?, initial_workspace_revision = ?,
-                    attempt = ?, last_completed_step = ?, lease_owner = ?, lease_expires_at = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                task.kind().name(),
-                task.status().name(),
-                task.modelRef().providerId(),
-                task.modelRef().modelId(),
-                task.maxSteps(),
-                task.maxOutputTokens(),
-                task.parallelToolCalls(),
-                task.configurationFingerprint(),
-                task.initialWorkspaceRevision(),
-                task.attempt(),
-                task.lastCompletedStep(),
-                task.leaseOwner(),
-                nullableTimestamp(task.leaseExpiresAt()),
-                timestamp(task.updatedAt()),
-                task.id().toString()
-        ), "task", task.id());
-    }
-    /**
-     * 使用比较并交换语义执行原子状态迁移，防止并发终态覆盖。
+     * 同时校验状态与 task attempt，阻止租约失效的旧执行器继续写任务状态。
      */
     @Override
     public boolean compareAndSetTaskStatus(
             UUID taskId,
+            int expectedTaskAttempt,
             Set<TaskStatus> expected,
             TaskStatus status,
             Instant now
@@ -411,50 +434,280 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         arguments.add(status.name());
         arguments.add(timestamp(now));
         arguments.add(taskId.toString());
+        arguments.add(expectedTaskAttempt);
         expected.stream().sorted(Comparator.comparing(Enum::name))
                 .map(Enum::name)
                 .forEach(arguments::add);
-        String placeholders = placeholders(expected.size());
         return jdbcTemplate.update(
-                "UPDATE agent_task SET status = ?, updated_at = ? WHERE id = ? AND status IN ("
-                        + placeholders + ")",
+                "UPDATE agent_task SET status = ?, updated_at = ? "
+                        + "WHERE id = ? AND attempt = ? AND status IN ("
+                        + placeholders(expected.size()) + ")",
                 arguments.toArray()
         ) == 1;
     }
+
     /**
-     * 更新指定对象的持久化状态。
+     * 在一个 InnoDB 事务中迁移中断状态并追加唯一取消请求 Item。
+     *
+     * <p>Codex 的可确认语义是中断请求幂等、先通知任务取消，再统一发送 Turn 中断终态；
+     * Task→Thread 行锁、task attempt fencing 与多表事务属于 Infinity 的多 JVM/MySQL 适配。</p>
      */
     @Override
-    public void updateTaskProgress(UUID taskId, int lastCompletedStep, Instant now) {
-        int updated = jdbcTemplate.update(
-                """
-                UPDATE agent_task
-                SET last_completed_step = GREATEST(last_completed_step, ?), updated_at = ?
-                WHERE id = ?
-                  AND status NOT IN ('COMPLETED', 'ABORTED', 'RECONCILIATION_REQUIRED',
-                                     'FAILED', 'CANCELLED')
-                """,
-                lastCompletedStep,
-                timestamp(now),
-                taskId.toString()
-        );
-        if (updated == 0 && findTask(taskId).isEmpty()) {
-            throw new IllegalArgumentException("Unknown task: " + taskId);
-        }
+    public TaskInterruptionOutcome requestTaskInterruption(TaskInterruptionRequest request) {
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(request.taskId()).orElse(null);
+            if (task == null || task.attempt() != request.expectedTaskAttempt()) {
+                return TaskInterruptionOutcome.LOST_RACE;
+            }
+
+            // 与 Steer 和终态收口保持 Task→Thread 加锁顺序，使输入、中断和完成只形成
+            // 一种数据库顺序，避免跨 JVM 循环等待和半完成聚合。
+            lockThread(task.threadId());
+            if (task.status() == TaskStatus.INTERRUPTING) {
+                return TaskInterruptionOutcome.ALREADY_REQUESTED;
+            }
+            if (!INTERRUPTIBLE_TASK_STATUSES.contains(task.status())) {
+                return TaskInterruptionOutcome.LOST_RACE;
+            }
+
+            int updated = jdbcTemplate.update(
+                    "UPDATE agent_task SET status = 'INTERRUPTING', updated_at = ? "
+                            + "WHERE id = ? AND attempt = ? AND status = ?",
+                    timestamp(request.requestedAt()),
+                    task.id().toString(),
+                    request.expectedTaskAttempt(),
+                    task.status().name()
+            );
+            if (updated != 1) {
+                return TaskInterruptionOutcome.LOST_RACE;
+            }
+
+            // Item 插入失败会回滚前面的状态更新；不会暴露只有 INTERRUPTING、没有审计
+            // 事实的跨事务窗口。任务行锁同时让重复请求只能观察首次提交结果。
+            insertItem(
+                    task.withStatus(TaskStatus.INTERRUPTING, request.requestedAt()),
+                    null,
+                    request.expectedTaskAttempt(),
+                    request.cancellationRequestedItem()
+            );
+            return TaskInterruptionOutcome.REQUESTED;
+        }), "requestTaskInterruption");
+    }
+
+    /**
+     * 在一个事务中启动 Task 聚合并追加启动事件。
+     */
+    @Override
+    public boolean startTaskAttempt(
+            UUID taskId,
+            int expectedTaskAttempt,
+            Set<TaskStatus> expectedStatuses,
+            ItemWrite taskStartedItem,
+            ItemWrite turnStartedItem,
+            Instant now
+    ) {
+        return Boolean.TRUE.equals(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(taskId).orElse(null);
+            if (task == null || task.attempt() != expectedTaskAttempt
+                    || !expectedStatuses.contains(task.status())) {
+                return false;
+            }
+            lockThread(task.threadId());
+            int updated = jdbcTemplate.update(
+                    "UPDATE agent_task SET status = 'RUNNING', updated_at = ? "
+                            + "WHERE id = ? AND attempt = ? AND status IN ("
+                            + placeholders(expectedStatuses.size()) + ")",
+                    startTaskArguments(now, taskId, expectedTaskAttempt, expectedStatuses)
+            );
+            if (updated != 1) {
+                return false;
+            }
+            requireSingleRow(jdbcTemplate.update(
+                    "UPDATE agent_turn SET status = 'RUNNING', updated_at = ? WHERE id = ?",
+                    timestamp(now), task.turnId().toString()
+            ), "turn", task.turnId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET status = 'RUNNING', version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id = ?
+                    """,
+                    timestamp(now), task.threadId().toString(), task.id().toString()
+            ), "thread", task.threadId());
+            insertItem(task, null, expectedTaskAttempt, taskStartedItem);
+            insertItem(task, null, expectedTaskAttempt, turnStartedItem);
+            return true;
+        }));
     }
     /**
-     * 尝试获得任务的独占执行租约；冲突时不阻塞并返回失败。
+     * 原子完成 Step、推进任务进度并追加完成事件。
+     */
+    @Override
+    public boolean completeStep(
+            AgentStep completedStep,
+            int expectedTaskAttempt,
+            ItemWrite completedItem,
+            Instant now
+    ) {
+        return Boolean.TRUE.equals(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(completedStep.taskId()).orElse(null);
+            if (task == null || task.attempt() != expectedTaskAttempt
+                    || task.status().isTerminal()) {
+                return false;
+            }
+            int stepUpdated = jdbcTemplate.update(
+                    """
+                    UPDATE agent_step
+                    SET status = 'COMPLETED', updated_at = ?
+                    WHERE id = ? AND task_id = ? AND task_attempt = ?
+                      AND status NOT IN ('COMPLETED', 'FAILED', 'ABORTED')
+                    """,
+                    timestamp(completedStep.updatedAt()),
+                    completedStep.id().toString(),
+                    completedStep.taskId().toString(),
+                    completedStep.taskAttempt()
+            );
+            if (stepUpdated != 1) {
+                return false;
+            }
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_task
+                    SET last_completed_step = GREATEST(last_completed_step, ?), updated_at = ?
+                    WHERE id = ? AND attempt = ?
+                      AND status NOT IN ('COMPLETED', 'ABORTED', 'RECONCILIATION_REQUIRED',
+                                         'FAILED', 'CANCELLED')
+                    """,
+                    completedStep.sequence(), timestamp(now), completedStep.taskId().toString(),
+                    expectedTaskAttempt
+            ), "task", completedStep.taskId());
+            insertItem(task, completedStep.id(), expectedTaskAttempt, completedItem);
+            return true;
+        }));
+    }
+
+    /**
+     * 在 Task 与 Thread 行锁保护下原子完成 FINAL_READY Step，并裁决成功终态或继续 Steer。
+     */
+    @Override
+    public TaskFinalizationOutcome finalizeFinalResponse(
+            FinalResponseFinalization finalization
+    ) {
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(finalization.taskId()).orElse(null);
+            if (task == null
+                    || task.attempt() != finalization.expectedTaskAttempt()
+                    || task.status() != TaskStatus.RUNNING) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+
+            // Steer 入队和最终响应收口采用相同的 Task→Thread 加锁顺序。获得 Thread
+            // 锁后，本事务观察到的 pending input 判定会一直稳定到提交。
+            lockThread(task.threadId());
+            List<AgentStep> matched = jdbcTemplate.query(
+                    stepSelect()
+                            + " WHERE id = ? AND task_id = ? AND task_attempt = ? FOR UPDATE",
+                    STEP_MAPPER,
+                    finalization.finalStepId().toString(),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            );
+            if (matched.size() != 1 || matched.getFirst().status() != StepStatus.FINAL_READY) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+            AgentStep finalStep = matched.getFirst();
+
+            // FINAL_READY 已经证明模型响应批次完整持久化。Step、任务进度和完成事件
+            // 必须先在本事务中一起提交；即使存在晚到 Steer，也不能留下待恢复的旧 Step。
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_step
+                    SET status = 'COMPLETED', updated_at = ?
+                    WHERE id = ? AND task_id = ? AND task_attempt = ? AND status = 'FINAL_READY'
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    finalStep.id().toString(),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            ), "step", finalStep.id());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_task
+                    SET last_completed_step = GREATEST(last_completed_step, ?), updated_at = ?
+                    WHERE id = ? AND attempt = ? AND status = 'RUNNING'
+                    """,
+                    finalStep.sequence(),
+                    timestamp(finalization.finalizedAt()),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            ), "task", task.id());
+            insertItem(
+                    task,
+                    finalStep.id(),
+                    finalization.expectedTaskAttempt(),
+                    finalization.stepCompletedItem()
+            );
+
+            Integer pendingCount = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*) FROM agent_input_queue
+                    WHERE target_task_id = ? AND processing_status IN ('PENDING', 'CLAIMED')
+                    """,
+                    Integer.class,
+                    task.id().toString()
+            );
+            if (pendingCount != null && pendingCount > 0) {
+                return TaskFinalizationOutcome.INPUT_PENDING;
+            }
+
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_task SET status = 'COMPLETED', updated_at = ?
+                    WHERE id = ? AND attempt = ? AND status = 'RUNNING'
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            ), "task", task.id());
+            requireSingleRow(jdbcTemplate.update(
+                    "UPDATE agent_turn SET status = 'COMPLETED', updated_at = ? WHERE id = ?",
+                    timestamp(finalization.finalizedAt()),
+                    task.turnId().toString()
+            ), "turn", task.turnId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET status = 'IDLE', active_task_id = NULL,
+                        version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id = ?
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    task.threadId().toString(),
+                    task.id().toString()
+            ), "thread", task.threadId());
+            insertItem(
+                    task,
+                    null,
+                    finalization.expectedTaskAttempt(),
+                    finalization.turnCompletedItem()
+            );
+            return TaskFinalizationOutcome.FINALIZED;
+        }), "原子收口最终响应聚合");
+    }
+    /**
+     * 在 Thread 行锁内同时校验 attempt 后获取租约。
      */
     @Override
     public boolean tryAcquireTaskLease(
             UUID taskId,
+            int expectedTaskAttempt,
             String owner,
             Instant now,
             Instant expiresAt
     ) {
         Boolean acquired = transactionTemplate.execute(transactionStatus -> {
             AgentTask task = lockTask(taskId).orElse(null);
-            if (task == null || task.status().isTerminal()) {
+            if (task == null || task.attempt() != expectedTaskAttempt || task.status().isTerminal()) {
                 return false;
             }
             lockThread(task.threadId());
@@ -465,82 +718,59 @@ public final class MySqlAgentStateStore implements AgentStateStore {
             if (!leaseAvailable) {
                 return false;
             }
-            List<String> conflicting = jdbcTemplate.query(
-                    """
-                    SELECT id
-                    FROM agent_task
-                    WHERE thread_id = ?
-                      AND id <> ?
-                      AND status NOT IN ('COMPLETED', 'ABORTED', 'RECONCILIATION_REQUIRED',
-                                         'FAILED', 'CANCELLED')
-                      AND lease_owner IS NOT NULL
-                      AND lease_expires_at > ?
-                    FOR UPDATE
-                    """,
-                    (rs, rowNum) -> rs.getString("id"),
-                    task.threadId().toString(),
-                    taskId.toString(),
-                    timestamp(now)
-            );
-            if (!conflicting.isEmpty()) {
-                return false;
-            }
             return jdbcTemplate.update(
                     """
                     UPDATE agent_task
                     SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND attempt = ?
+                      AND status NOT IN ('COMPLETED', 'ABORTED', 'RECONCILIATION_REQUIRED',
+                                         'FAILED', 'CANCELLED')
                     """,
-                    owner,
-                    timestamp(expiresAt),
-                    timestamp(now),
-                    taskId.toString()
+                    owner, timestamp(expiresAt), timestamp(now), taskId.toString(),
+                    expectedTaskAttempt
             ) == 1;
         });
-        boolean result = Boolean.TRUE.equals(acquired);
-        if (result && LOGGER.isDebugEnabled()) {
-            // 租约拥有者属于调度元数据，可以安全记录；这里不输出任务输入或模型上下文。
-            LOGGER.debug(
-                    "infinity.agent.store.lease_acquired",
-                    AgentLogContext.taskOnly(taskId),
-                    "owner=" + owner
-            );
-        }
-        return result;
+        return Boolean.TRUE.equals(acquired);
     }
     /**
-     * 续期当前 Runtime 持有的任务租约。
+     * 仅为仍匹配当前 attempt 的 Lease Owner 续期。
      */
     @Override
-    public boolean renewTaskLease(UUID taskId, String owner, Instant now, Instant expiresAt) {
+    public boolean renewTaskLease(
+            UUID taskId,
+            int expectedTaskAttempt,
+            String owner,
+            Instant now,
+            Instant expiresAt
+    ) {
         return jdbcTemplate.update(
                 """
                 UPDATE agent_task
                 SET lease_expires_at = ?, updated_at = ?
-                WHERE id = ? AND lease_owner = ?
+                WHERE id = ? AND attempt = ? AND lease_owner = ?
                   AND status NOT IN ('COMPLETED', 'ABORTED', 'RECONCILIATION_REQUIRED',
                                      'FAILED', 'CANCELLED')
                 """,
-                timestamp(expiresAt),
-                timestamp(now),
-                taskId.toString(),
-                owner
+                timestamp(expiresAt), timestamp(now), taskId.toString(), expectedTaskAttempt, owner
         ) == 1;
     }
     /**
-     * 释放当前 Runtime 持有的任务租约或资源。
+     * 仅释放仍属于指定 attempt 的租约，旧执行器不能清除新租约。
      */
     @Override
-    public void releaseTaskLease(UUID taskId, String owner, Instant now) {
+    public void releaseTaskLease(
+            UUID taskId,
+            int expectedTaskAttempt,
+            String owner,
+            Instant now
+    ) {
         jdbcTemplate.update(
                 """
                 UPDATE agent_task
                 SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-                WHERE id = ? AND lease_owner = ?
+                WHERE id = ? AND attempt = ? AND lease_owner = ?
                 """,
-                timestamp(now),
-                taskId.toString(),
-                owner
+                timestamp(now), taskId.toString(), expectedTaskAttempt, owner
         );
     }
     /**
@@ -559,7 +789,10 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         );
     }
     /**
-     * 在事务内锁定任务，核对尝试次数和失效租约，并原子抢占恢复执行权。
+     * 在单一事务内接管 Task、未完成 Step、Tool Ledger、Turn、Thread 与恢复事件。
+     *
+     * <p>该事务是 Infinity 面向多 JVM/MySQL 部署的工程适配。任何校验或写入失败都会整体
+     * 回滚，调用方不能再通过逐表补写完成恢复。</p>
      */
     @Override
     public Optional<AgentTask> beginTaskRecovery(
@@ -567,9 +800,17 @@ public final class MySqlAgentStateStore implements AgentStateStore {
             int expectedAttempt,
             String leaseOwner,
             Instant now,
-            Instant leaseExpiresAt
+            Instant leaseExpiresAt,
+            ItemWrite recoveryStartedItem
     ) {
-        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+        Objects.requireNonNull(recoveryStartedItem, "recoveryStartedItem must not be null");
+        if (recoveryStartedItem.type() != AgentItemType.RECOVERY_STARTED) {
+            throw new IllegalArgumentException(
+                    "Recovery claim item must be RECOVERY_STARTED"
+            );
+        }
+        Optional<AgentTask> claimed = requiredTransactionResult(
+                transactionTemplate.execute(transactionStatus -> {
             AgentTask task = lockTask(taskId).orElse(null);
             if (task == null
                     || task.attempt() != expectedAttempt
@@ -579,6 +820,14 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 return Optional.<AgentTask>empty();
             }
             lockThread(task.threadId());
+            String activeTaskId = jdbcTemplate.queryForObject(
+                    "SELECT active_task_id FROM agent_thread WHERE id = ?",
+                    String.class,
+                    task.threadId().toString()
+            );
+            if (!task.id().toString().equals(activeTaskId)) {
+                return Optional.<AgentTask>empty();
+            }
             List<String> conflicting = jdbcTemplate.query(
                     """
                     SELECT id
@@ -616,14 +865,96 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     taskId.toString(),
                     expectedAttempt
             );
-            return updated == 1 ? Optional.of(recovering) : Optional.empty();
+            if (updated != 1) {
+                return Optional.<AgentTask>empty();
+            }
+
+            // Task attempt、未完成 Step 与该 Step 的整批工具账本必须在同一事务接管。
+            // 新 attempt 接管后，旧 Lease Owner 即使晚到也无法通过 task_attempt fencing。
+            jdbcTemplate.update(
+                    """
+                    UPDATE agent_tool_execution tool_record
+                    JOIN agent_step step_record ON step_record.id = tool_record.step_id
+                    SET tool_record.task_attempt = ?,
+                        tool_record.success = CASE
+                            WHEN tool_record.status = 'RUNNING' THEN NULL
+                            ELSE tool_record.success
+                        END,
+                        tool_record.error_code = CASE
+                            WHEN tool_record.status = 'RUNNING' THEN 'PROCESS_RESTART'
+                            ELSE tool_record.error_code
+                        END,
+                        tool_record.error_message = CASE
+                            WHEN tool_record.status = 'RUNNING'
+                                THEN 'Tool was running when its lease expired'
+                            ELSE tool_record.error_message
+                        END,
+                        tool_record.failure_kind = CASE
+                            WHEN tool_record.status = 'RUNNING' THEN 'FATAL'
+                            ELSE tool_record.failure_kind
+                        END,
+                        tool_record.status = CASE
+                            WHEN tool_record.status = 'RUNNING' THEN 'UNKNOWN'
+                            ELSE tool_record.status
+                        END,
+                        tool_record.updated_at = ?
+                    WHERE step_record.task_id = ?
+                      AND step_record.task_attempt = ?
+                      AND step_record.status NOT IN ('COMPLETED', 'FAILED', 'ABORTED')
+                      AND tool_record.task_attempt = ?
+                    """,
+                    recovering.attempt(),
+                    timestamp(now),
+                    taskId.toString(),
+                    expectedAttempt,
+                    expectedAttempt
+            );
+            jdbcTemplate.update(
+                    """
+                    UPDATE agent_step
+                    SET task_attempt = ?, updated_at = ?
+                    WHERE task_id = ? AND task_attempt = ?
+                      AND status NOT IN ('COMPLETED', 'FAILED', 'ABORTED')
+                    """,
+                    recovering.attempt(),
+                    timestamp(now),
+                    taskId.toString(),
+                    expectedAttempt
+            );
+            requireSingleRow(jdbcTemplate.update(
+                    "UPDATE agent_turn SET status = 'RECOVERING', updated_at = ? "
+                            + "WHERE id = ? AND thread_id = ?",
+                    timestamp(now),
+                    recovering.turnId().toString(),
+                    recovering.threadId().toString()
+            ), "turn", recovering.turnId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET status = 'RECOVERING', version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id = ?
+                    """,
+                    timestamp(now),
+                    recovering.threadId().toString(),
+                    recovering.id().toString()
+            ), "thread", recovering.threadId());
+            insertItem(
+                    recovering,
+                    null,
+                    recovering.attempt(),
+                    recoveryStartedItem
+            );
+            return Optional.of(recovering);
         }), "begin task recovery");
+        claimed.ifPresent(task -> LOGGER.info(
+                "infinity.agent.store.recovery_claimed",
+                AgentLogContext.task(task.threadId(), task.turnId(), task.id()),
+                "attempt=" + task.attempt()
+        ));
+        return claimed;
     }
-    /**
-     * 插入新的持久化记录，并返回数据库中的稳定表示。
-     */
-    @Override
-    public AgentStep insertStep(AgentStep step) {
+    /** 在已锁定 Task 且校验 attempt 后插入新的模型采样 Step。 */
+    private AgentStep insertStepInternal(AgentStep step) {
         jdbcTemplate.update(
                 """
                 INSERT INTO agent_step(
@@ -646,6 +977,40 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         );
         return step;
     }
+
+    /**
+     * 原子提交采样 Step、不可变世界状态和上下文变化历史。
+     */
+    @Override
+    public boolean prepareModelStep(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            int expectedTaskAttempt,
+            ModelStepPreparation preparation
+    ) {
+        return Boolean.TRUE.equals(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(taskId).orElse(null);
+            AgentStep step = preparation.step();
+            if (!matchesAttempt(task, threadId, turnId, null, expectedTaskAttempt)
+                    || !step.taskId().equals(taskId)
+                    || step.taskAttempt() != expectedTaskAttempt) {
+                return false;
+            }
+            insertStepInternal(step);
+            saveWorldStateSnapshotInternal(
+                    threadId, turnId, taskId, step.id(), preparation.worldState(),
+                    preparation.preparedAt()
+            );
+            for (TranscriptWrite write : preparation.transcripts()) {
+                insertTranscript(task, step.id(), expectedTaskAttempt, write);
+            }
+            for (ItemWrite write : preparation.items()) {
+                insertItem(task, step.id(), expectedTaskAttempt, write);
+            }
+            return true;
+        }));
+    }
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
      */
@@ -665,16 +1030,20 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         );
     }
     /**
-     * 保存对象当前状态，并保留调用方提供的并发约束。
+     * 通过 Task 行上的当前 attempt 对 Step 更新进行 fencing。
      */
     @Override
-    public void saveStep(AgentStep step) {
-        requireSingleRow(jdbcTemplate.update(
+    public boolean saveStep(AgentStep step, int expectedTaskAttempt) {
+        return jdbcTemplate.update(
                 """
                 UPDATE agent_step
                 SET status = ?, snapshot_fingerprint = ?, tool_catalog_hash = ?,
                     world_state_hash = ?, workspace_revision = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND task_id = ? AND task_attempt = ?
+                  AND EXISTS (
+                      SELECT 1 FROM agent_task
+                      WHERE id = ? AND attempt = ?
+                  )
                 """,
                 step.status().name(),
                 step.snapshotFingerprint(),
@@ -682,23 +1051,150 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 step.worldStateHash(),
                 step.workspaceRevision(),
                 timestamp(step.updatedAt()),
-                step.id().toString()
-        ), "step", step.id());
+                step.id().toString(),
+                step.taskId().toString(),
+                step.taskAttempt(),
+                step.taskId().toString(),
+                expectedTaskAttempt
+        ) == 1;
     }
+
     /**
-     * 批量标记符合条件的未完成记录，并返回受影响结果。
+     * 原子提交完整模型输出批次，并在提交完成后开放工具派发。
      */
     @Override
-    public void markIncompleteStepsAborted(UUID taskId, Instant now) {
-        jdbcTemplate.update(
-                """
-                UPDATE agent_step
-                SET status = 'ABORTED', updated_at = ?
-                WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'ABORTED')
-                """,
-                timestamp(now),
-                taskId.toString()
-        );
+    public boolean persistModelOutputBatch(ModelOutputBatch batch) {
+        return Boolean.TRUE.equals(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(batch.taskId()).orElse(null);
+            if (task == null || task.attempt() != batch.expectedTaskAttempt()
+                    || task.status().isTerminal()) {
+                return false;
+            }
+            List<AgentStep> matched = jdbcTemplate.query(
+                    stepSelect() + " WHERE id = ? AND task_id = ? AND task_attempt = ? FOR UPDATE",
+                    STEP_MAPPER,
+                    batch.stepId().toString(),
+                    batch.taskId().toString(),
+                    batch.expectedTaskAttempt()
+            );
+            if (matched.size() != 1 || matched.getFirst().status() != batch.expectedStepStatus()) {
+                return false;
+            }
+            for (TranscriptWrite write : batch.transcripts()) {
+                insertTranscript(task, batch.stepId(), batch.expectedTaskAttempt(), write);
+            }
+            for (ItemWrite write : batch.items()) {
+                insertItem(task, batch.stepId(), batch.expectedTaskAttempt(), write);
+            }
+            return jdbcTemplate.update(
+                    """
+                    UPDATE agent_step
+                    SET status = ?, updated_at = ?
+                    WHERE id = ? AND task_id = ? AND task_attempt = ? AND status = ?
+                    """,
+                    batch.completedBatchStatus().name(),
+                    timestamp(batch.completedAt()),
+                    batch.stepId().toString(),
+                    batch.taskId().toString(),
+                    batch.expectedTaskAttempt(),
+                    batch.expectedStepStatus().name()
+            ) == 1;
+        }));
+    }
+
+    /**
+     * 在单一 MySQL 事务中提交非正常模型响应并终结完整任务聚合。
+     *
+     * <p>Task 与 Thread 行锁先确定当前活动执行者，随后写入安全完成项、关闭 Step、
+     * 终结 Task/Turn/Thread 并追加 ERROR 事件。事务任一步失败都会整体回滚，因此不存在
+     * “Step 已失败但 Task 仍可被恢复器重新采样”的持久化窗口。</p>
+     */
+    @Override
+    public TaskFinalizationOutcome finalizeModelResponseFailure(
+            ModelResponseFailureFinalization finalization
+    ) {
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(finalization.taskId()).orElse(null);
+            if (task == null
+                    || task.attempt() != finalization.expectedTaskAttempt()
+                    || task.status() != TaskStatus.RUNNING) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+            lockThread(task.threadId());
+            List<AgentStep> matched = jdbcTemplate.query(
+                    stepSelect() + " WHERE id = ? AND task_id = ? AND task_attempt = ? FOR UPDATE",
+                    STEP_MAPPER,
+                    finalization.stepId().toString(),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            );
+            if (matched.size() != 1
+                    || matched.getFirst().status() != finalization.expectedStepStatus()) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+            for (TranscriptWrite write : finalization.transcripts()) {
+                insertTranscript(
+                        task,
+                        finalization.stepId(),
+                        finalization.expectedTaskAttempt(),
+                        write
+                );
+            }
+            for (ItemWrite write : finalization.items()) {
+                insertItem(
+                        task,
+                        finalization.stepId(),
+                        finalization.expectedTaskAttempt(),
+                        write
+                );
+            }
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_step
+                    SET status = 'FAILED', updated_at = ?
+                    WHERE id = ? AND task_id = ? AND task_attempt = ? AND status = ?
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    finalization.stepId().toString(),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt(),
+                    finalization.expectedStepStatus().name()
+            ), "step", finalization.stepId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_task
+                    SET status = 'FAILED', lease_owner = NULL, lease_expires_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND attempt = ? AND status = 'RUNNING'
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    task.id().toString(),
+                    finalization.expectedTaskAttempt()
+            ), "task", task.id());
+            requireSingleRow(jdbcTemplate.update(
+                    "UPDATE agent_turn SET status = 'FAILED', updated_at = ? WHERE id = ?",
+                    timestamp(finalization.finalizedAt()),
+                    task.turnId().toString()
+            ), "turn", task.turnId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET status = 'FAILED', active_task_id = NULL,
+                        version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id = ?
+                    """,
+                    timestamp(finalization.finalizedAt()),
+                    task.threadId().toString(),
+                    task.id().toString()
+            ), "thread", task.threadId());
+            insertItem(
+                    task,
+                    finalization.stepId(),
+                    finalization.expectedTaskAttempt(),
+                    finalization.failureItem()
+            );
+            return TaskFinalizationOutcome.FINALIZED;
+        }), "finalize terminated model response");
     }
     /**
      * 将步骤实际使用的分区化世界状态快照写入独立上下文表。
@@ -712,8 +1208,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
      * @param snapshot 世界状态快照
      * @param now 持久化时间
      */
-    @Override
-    public void saveWorldStateSnapshot(
+    private void saveWorldStateSnapshotInternal(
             UUID threadId,
             UUID turnId,
             UUID taskId,
@@ -723,16 +1218,38 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     ) {
         Objects.requireNonNull(snapshot, "snapshot 不能为空");
         requiredTransactionResult(transactionTemplate.execute(status -> {
+            AgentTask task = lockTask(taskId).orElse(null);
+            AgentStep step = findStep(stepId).orElse(null);
+            if (task == null || step == null || task.attempt() != step.taskAttempt()
+                    || !task.threadId().equals(threadId) || !task.turnId().equals(turnId)) {
+                throw new IllegalStateException("Stale task attempt cannot save world state: " + stepId);
+            }
+            List<String> existing = jdbcTemplate.query(
+                    """
+                    SELECT CONCAT_WS('|', thread_id, turn_id, task_id, workspace_revision, snapshot_hash)
+                    FROM agent_context_snapshot
+                    WHERE step_id = ?
+                    FOR UPDATE
+                    """,
+                    (rs, rowNum) -> rs.getString(1),
+                    stepId.toString()
+            );
+            String expectedIdentity = String.join(
+                    "|", threadId.toString(), turnId.toString(), taskId.toString(),
+                    snapshot.workspaceRevision(), snapshot.hash()
+            );
+            if (!existing.isEmpty()) {
+                if (!expectedIdentity.equals(existing.getFirst())) {
+                    throw new IllegalStateException("World state snapshot is immutable: " + stepId);
+                }
+                return Boolean.TRUE;
+            }
             jdbcTemplate.update(
                     """
                     INSERT INTO agent_context_snapshot(
                         step_id, thread_id, turn_id, task_id, workspace_revision,
                         snapshot_hash, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON DUPLICATE KEY UPDATE
-                        workspace_revision = VALUES(workspace_revision),
-                        snapshot_hash = VALUES(snapshot_hash),
-                        created_at = VALUES(created_at)
                     """,
                     stepId.toString(),
                     threadId.toString(),
@@ -741,10 +1258,6 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     snapshot.workspaceRevision(),
                     snapshot.hash(),
                     timestamp(now)
-            );
-            jdbcTemplate.update(
-                    "DELETE FROM agent_context_section WHERE step_id = ?",
-                    stepId.toString()
             );
             for (int index = 0; index < snapshot.sections().size(); index++) {
                 WorldStateSectionSnapshot section = snapshot.sections().get(index);
@@ -852,15 +1365,16 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     }
 
     /**
-     * 以追加方式写入不可变事件或会话记录。
+     * 锁定任务并校验 attempt 后追加 Transcript。
      */
     @Override
-    public TranscriptEntry appendTranscript(
+    public Optional<TranscriptEntry> appendTranscript(
             UUID publicId,
             UUID threadId,
             UUID turnId,
             UUID taskId,
             UUID stepId,
+            int expectedTaskAttempt,
             TranscriptEntryType type,
             String callId,
             String toolName,
@@ -868,31 +1382,20 @@ public final class MySqlAgentStateStore implements AgentStateStore {
             String content,
             Instant now
     ) {
-        long sequence = insertWithGeneratedKey(
-                """
-                INSERT INTO agent_transcript(
-                    public_id, thread_id, turn_id, task_id, step_id, entry_type,
-                    call_id, tool_name, success, content, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                statement -> {
-                    statement.setString(1, publicId.toString());
-                    statement.setString(2, threadId.toString());
-                    statement.setString(3, turnId.toString());
-                    statement.setString(4, taskId.toString());
-                    setNullableUuid(statement, 5, stepId);
-                    statement.setString(6, type.name());
-                    setNullableString(statement, 7, callId);
-                    setNullableString(statement, 8, toolName);
-                    setNullableBoolean(statement, 9, success);
-                    statement.setString(10, content);
-                    statement.setTimestamp(11, timestamp(now));
-                }
-        );
-        return new TranscriptEntry(
-                sequence, publicId, threadId, turnId, taskId, stepId, type, callId, toolName,
-                success, content, now
-        );
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(taskId).orElse(null);
+            if (!matchesAttempt(task, threadId, turnId, stepId, expectedTaskAttempt)) {
+                return Optional.<TranscriptEntry>empty();
+            }
+            return Optional.of(insertTranscript(
+                    task,
+                    stepId,
+                    expectedTaskAttempt,
+                    new TranscriptWrite(
+                            publicId, type, callId, toolName, success, content, now
+                    )
+            ));
+        }), "append fenced transcript");
     }
     /**
      * 按照稳定顺序返回符合条件的持久化对象列表。
@@ -921,19 +1424,33 @@ public final class MySqlAgentStateStore implements AgentStateStore {
      */
     @Override
     public ToolExecutionRecord insertToolExecution(ToolExecutionRecord execution) {
-        jdbcTemplate.update(
-                """
-                INSERT INTO agent_tool_execution(
-                    id, thread_id, turn_id, task_id, step_id, call_index,
-                    call_id, tool_name, arguments_json, arguments_hash,
-                    snapshot_fingerprint, workspace_revision, retry_mode, status,
-                    attempt, success, output, error_code, error_message, failure_kind,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                toolExecutionArguments(execution)
-        );
-        return execution;
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(execution.taskId()).orElse(null);
+            if (!matchesAttempt(
+                    task,
+                    execution.threadId(),
+                    execution.turnId(),
+                    execution.stepId(),
+                    execution.taskAttempt()
+            )) {
+                throw new IllegalStateException(
+                        "Stale task attempt cannot insert tool execution: " + execution.taskId()
+                );
+            }
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO agent_tool_execution(
+                        id, thread_id, turn_id, task_id, task_attempt, step_id, call_index,
+                        call_id, tool_name, arguments_json, arguments_hash,
+                        snapshot_fingerprint, workspace_revision, retry_mode, status,
+                        attempt, success, output, error_code, error_message, failure_kind,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    toolExecutionArguments(execution)
+            );
+            return execution;
+        }), "insert fenced tool execution");
     }
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
@@ -958,11 +1475,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 taskId.toString()
         );
     }
-    /**
-     * 保存对象当前状态，并保留调用方提供的并发约束。
-     */
-    @Override
-    public void saveToolExecution(ToolExecutionRecord execution) {
+    /** 在已确认当前 Task attempt 后更新工具账本。 */
+    private void updateToolExecutionInternal(ToolExecutionRecord execution) {
         requireSingleRow(jdbcTemplate.update(
                 """
                 UPDATE agent_tool_execution
@@ -970,7 +1484,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     arguments_hash = ?, snapshot_fingerprint = ?, workspace_revision = ?,
                     retry_mode = ?, status = ?, attempt = ?, success = ?, output = ?,
                     error_code = ?, error_message = ?, failure_kind = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND task_attempt = ?
+                  AND task_attempt = (SELECT attempt FROM agent_task WHERE id = ?)
                 """,
                 execution.stepId().toString(),
                 execution.callIndex(),
@@ -988,7 +1503,9 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 execution.errorMessage(),
                 execution.failureKind(),
                 timestamp(execution.updatedAt()),
-                execution.id().toString()
+                execution.id().toString(),
+                execution.taskAttempt(),
+                execution.taskId().toString()
         ), "tool execution", execution.id());
     }
     /**
@@ -1029,6 +1546,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         arguments.add(replacement.id().toString());
         arguments.add(taskId.toString());
         arguments.add(callId);
+        arguments.add(replacement.taskAttempt());
+        arguments.add(taskId.toString());
         expected.stream().sorted(Comparator.comparing(Enum::name))
                 .map(Enum::name)
                 .forEach(arguments::add);
@@ -1040,31 +1559,12 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     arguments_hash = ?, snapshot_fingerprint = ?, workspace_revision = ?,
                     retry_mode = ?, status = ?, attempt = ?, success = ?, output = ?,
                     error_code = ?, error_message = ?, failure_kind = ?, updated_at = ?
-                WHERE id = ? AND task_id = ? AND call_id = ? AND status IN (
+                WHERE id = ? AND task_id = ? AND call_id = ? AND task_attempt = ?
+                  AND task_attempt = (SELECT attempt FROM agent_task WHERE id = ?)
+                  AND status IN (
                 """ + placeholders(expected.size()) + ")",
                 arguments.toArray()
         ) == 1;
-    }
-    /**
-     * 批量标记符合条件的未完成记录，并返回受影响结果。
-     */
-    @Override
-    public List<ToolExecutionRecord> markRunningToolExecutionsUnknown(UUID taskId, Instant now) {
-        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
-            List<ToolExecutionRecord> running = jdbcTemplate.query(
-                    toolExecutionSelect()
-                            + " WHERE task_id = ? AND status = 'RUNNING' ORDER BY call_index FOR UPDATE",
-                    TOOL_EXECUTION_MAPPER,
-                    taskId.toString()
-            );
-            List<ToolExecutionRecord> unknown = new ArrayList<>(running.size());
-            for (ToolExecutionRecord execution : running) {
-                ToolExecutionRecord changed = copyUnknown(execution, now);
-                saveToolExecution(changed);
-                unknown.add(changed);
-            }
-            return List.copyOf(unknown);
-        }), "mark running tool executions unknown");
     }
     /**
      * 根据工具是否跨过派发边界关闭未完成工具账本。
@@ -1108,27 +1608,10 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     );
                     unknownAfterDispatch++;
                 }
-                saveToolExecution(changed);
+                updateToolExecutionInternal(changed);
             }
             return new ToolAbortSummary(abortedBeforeDispatch, unknownAfterDispatch);
         }), "close open tool executions for abort");
-    }
-    /**
-     * 把输入或动作追加到有界队列，供后续安全边界消费。
-     */
-    @Override
-    public QueuedInput enqueueInput(
-            UUID publicId,
-            UUID threadId,
-            UUID targetTurnId,
-            String content,
-            boolean triggerTurn,
-            Instant now
-    ) {
-        long sequence = insertInput(publicId, threadId, targetTurnId, content, triggerTurn, now);
-        return new QueuedInput(
-                sequence, publicId, threadId, targetTurnId, content, triggerTurn, now
-        );
     }
     /**
      * 在会话行锁保护下确认目标任务仍然活动，并原子写入 Steer 输入。
@@ -1152,45 +1635,83 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                     || task.status() == TaskStatus.INTERRUPTING) {
                 return Optional.<QueuedInput>empty();
             }
+            // 与成功响应收口共享 Thread 行锁，使“接收 Steer”与“释放 Active Turn”
+            // 在数据库层形成确定顺序，而不是依赖事务隔离级别下的非锁定 COUNT 查询。
+            lockThread(threadId);
             long sequence = insertInput(
-                    publicId, threadId, targetTurnId, content, triggerTurn, now
+                    publicId, threadId, targetTurnId, task.id(), task.attempt(), content,
+                    triggerTurn, now
             );
             return Optional.of(new QueuedInput(
-                    sequence, publicId, threadId, targetTurnId, content, triggerTurn, now
+                    sequence, publicId, threadId, targetTurnId, task.id(), task.attempt(),
+                    content, triggerTurn, InputStatus.PENDING, null, null, now
             ));
         }), "enqueue active task input");
     }
     /**
-     * 按入队顺序提取并标记已经消费的待处理输入。
+     * 原子认领 Steer、写入 Transcript/Item 并确认 APPLIED。
      */
     @Override
-    public List<QueuedInput> drainInputs(UUID threadId, UUID turnId) {
+    public List<QueuedInput> applyPendingInputs(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            int expectedTaskAttempt,
+            Instant now
+    ) {
         return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
-            List<QueuedInput> inputs = jdbcTemplate.query(
-                    """
-                    SELECT sequence_no, public_id, thread_id, target_turn_id,
-                           content, trigger_turn, created_at
-                    FROM agent_input_queue
-                    WHERE thread_id = ? AND (target_turn_id IS NULL OR target_turn_id = ?)
-                    ORDER BY sequence_no
-                    FOR UPDATE
+            AgentTask task = lockTask(taskId).orElse(null);
+            if (!matchesAttempt(task, threadId, turnId, null, expectedTaskAttempt)) {
+                return List.<QueuedInput>of();
+            }
+            List<QueuedInput> pending = jdbcTemplate.query(
+                    inputSelect() + """
+                     WHERE thread_id = ? AND target_turn_id = ? AND target_task_id = ?
+                       AND processing_status = 'PENDING'
+                     ORDER BY sequence_no
+                     FOR UPDATE
                     """,
                     INPUT_MAPPER,
-                    threadId.toString(),
-                    turnId.toString()
+                    threadId.toString(), turnId.toString(), taskId.toString()
             );
-            if (!inputs.isEmpty()) {
-                jdbcTemplate.update(
+            List<QueuedInput> applied = new ArrayList<>(pending.size());
+            for (QueuedInput input : pending) {
+                int claimed = jdbcTemplate.update(
                         """
-                        DELETE FROM agent_input_queue
-                        WHERE thread_id = ? AND (target_turn_id IS NULL OR target_turn_id = ?)
+                        UPDATE agent_input_queue
+                        SET processing_status = 'CLAIMED', task_attempt = ?, claimed_at = ?
+                        WHERE sequence_no = ? AND processing_status = 'PENDING'
                         """,
-                        threadId.toString(),
-                        turnId.toString()
+                        expectedTaskAttempt, timestamp(now), input.sequence()
                 );
+                if (claimed != 1) {
+                    throw new IllegalStateException("Failed to claim steer input: " + input.publicId());
+                }
+                insertTranscript(task, null, expectedTaskAttempt, new TranscriptWrite(
+                        input.publicId(), TranscriptEntryType.USER, null, null, null,
+                        input.content(), now
+                ));
+                insertItem(task, null, expectedTaskAttempt, new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.STEER_MESSAGE,
+                        "{\"inputId\":\"" + input.publicId() + "\"}", now
+                ));
+                requireSingleRow(jdbcTemplate.update(
+                        """
+                        UPDATE agent_input_queue
+                        SET processing_status = 'APPLIED', applied_at = ?
+                        WHERE sequence_no = ? AND processing_status = 'CLAIMED'
+                          AND task_attempt = ?
+                        """,
+                        timestamp(now), input.sequence(), expectedTaskAttempt
+                ), "steer input", input.publicId());
+                applied.add(new QueuedInput(
+                        input.sequence(), input.publicId(), input.threadId(), input.targetTurnId(),
+                        input.targetTaskId(), expectedTaskAttempt, input.content(),
+                        input.triggerTurn(), InputStatus.APPLIED, now, now, input.createdAt()
+                ));
             }
-            return List.copyOf(inputs);
-        }), "drain inputs");
+            return List.copyOf(applied);
+        }), "apply pending inputs");
     }
     /**
      * 判断当前对象是否满足指定条件。
@@ -1200,7 +1721,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         Integer count = jdbcTemplate.queryForObject(
                 """
                 SELECT COUNT(*) FROM agent_input_queue
-                WHERE thread_id = ? AND (target_turn_id IS NULL OR target_turn_id = ?)
+                WHERE thread_id = ? AND target_turn_id = ?
+                  AND processing_status IN ('PENDING', 'CLAIMED')
                 """,
                 Integer.class,
                 threadId.toString(),
@@ -1209,40 +1731,106 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         return count != null && count > 0;
     }
     /**
-     * 以追加方式写入不可变事件或会话记录。
+     * 锁定任务并校验 attempt 后追加生命周期 Item。
      */
     @Override
-    public AgentItem appendItem(
+    public Optional<AgentItem> appendItem(
             UUID publicId,
             UUID threadId,
             UUID turnId,
             UUID taskId,
             UUID stepId,
+            int expectedTaskAttempt,
             AgentItemType type,
             String payload,
             Instant now
     ) {
-        long sequence = insertWithGeneratedKey(
-                """
-                INSERT INTO agent_item(
-                    public_id, thread_id, turn_id, task_id, step_id,
-                    item_type, payload, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                statement -> {
-                    statement.setString(1, publicId.toString());
-                    statement.setString(2, threadId.toString());
-                    statement.setString(3, turnId.toString());
-                    setNullableUuid(statement, 4, taskId);
-                    setNullableUuid(statement, 5, stepId);
-                    statement.setString(6, type.name());
-                    statement.setString(7, payload);
-                    statement.setTimestamp(8, timestamp(now));
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(taskId).orElse(null);
+            if (!matchesAttempt(task, threadId, turnId, stepId, expectedTaskAttempt)) {
+                return Optional.<AgentItem>empty();
+            }
+            return Optional.of(insertItem(
+                    task, stepId, expectedTaskAttempt,
+                    new ItemWrite(publicId, type, payload, now)
+            ));
+        }), "append fenced item");
+    }
+
+    /**
+     * 在 Thread 行锁内收口 Task、Turn、Thread 和终态历史。
+     */
+    @Override
+    public TaskFinalizationOutcome finalizeTask(TaskFinalization finalization) {
+        return requiredTransactionResult(transactionTemplate.execute(transactionStatus -> {
+            AgentTask task = lockTask(finalization.taskId()).orElse(null);
+            if (task == null
+                    || task.attempt() != finalization.expectedTaskAttempt()
+                    || !finalization.expectedTaskStatuses().contains(task.status())) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+            lockThread(task.threadId());
+            if (finalization.requireNoPendingInput()) {
+                Integer count = jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*) FROM agent_input_queue
+                        WHERE target_task_id = ? AND processing_status IN ('PENDING', 'CLAIMED')
+                        """,
+                        Integer.class,
+                        task.id().toString()
+                );
+                if (count != null && count > 0) {
+                    return TaskFinalizationOutcome.INPUT_PENDING;
                 }
-        );
-        return new AgentItem(
-                sequence, publicId, threadId, turnId, taskId, stepId, type, payload, now
-        );
+            }
+            if (finalization.terminalTranscript() != null) {
+                insertTranscript(
+                        task, null, finalization.expectedTaskAttempt(),
+                        finalization.terminalTranscript()
+                );
+            }
+
+            List<Object> arguments = new ArrayList<>();
+            arguments.add(finalization.taskStatus().name());
+            arguments.add(timestamp(finalization.finalizedAt()));
+            arguments.add(task.id().toString());
+            arguments.add(finalization.expectedTaskAttempt());
+            finalization.expectedTaskStatuses().stream()
+                    .sorted(Comparator.comparing(Enum::name))
+                    .map(Enum::name)
+                    .forEach(arguments::add);
+            int taskUpdated = jdbcTemplate.update(
+                    "UPDATE agent_task SET status = ?, updated_at = ? WHERE id = ? AND attempt = ? "
+                            + "AND status IN ("
+                            + placeholders(finalization.expectedTaskStatuses().size()) + ")",
+                    arguments.toArray()
+            );
+            if (taskUpdated != 1) {
+                return TaskFinalizationOutcome.LOST_RACE;
+            }
+            requireSingleRow(jdbcTemplate.update(
+                    "UPDATE agent_turn SET status = ?, updated_at = ? WHERE id = ?",
+                    finalization.turnStatus().name(),
+                    timestamp(finalization.finalizedAt()),
+                    task.turnId().toString()
+            ), "turn", task.turnId());
+            requireSingleRow(jdbcTemplate.update(
+                    """
+                    UPDATE agent_thread
+                    SET status = ?, active_task_id = NULL,
+                        version = version + 1, updated_at = ?
+                    WHERE id = ? AND active_task_id = ?
+                    """,
+                    finalization.threadStatus().name(),
+                    timestamp(finalization.finalizedAt()),
+                    task.threadId().toString(),
+                    task.id().toString()
+            ), "thread", task.threadId());
+            insertItem(
+                    task, null, finalization.expectedTaskAttempt(), finalization.terminalItem()
+            );
+            return TaskFinalizationOutcome.FINALIZED;
+        }), "finalize task aggregate");
     }
     /**
      * 查询指定 Thread 的追加式生命周期事件。
@@ -1288,12 +1876,121 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     }
 
     /**
+     * 校验任务聚合和可选 Step 是否属于调用者持有的 attempt。
+     */
+    private boolean matchesAttempt(
+            AgentTask task,
+            UUID threadId,
+            UUID turnId,
+            UUID stepId,
+            int expectedTaskAttempt
+    ) {
+        if (task == null || task.attempt() != expectedTaskAttempt
+                || !task.threadId().equals(threadId) || !task.turnId().equals(turnId)) {
+            return false;
+        }
+        if (stepId == null) {
+            return true;
+        }
+        return !jdbcTemplate.query(
+                "SELECT id FROM agent_step WHERE id = ? AND task_id = ? AND task_attempt = ?",
+                (rs, rowNum) -> rs.getString("id"),
+                stepId.toString(), task.id().toString(), expectedTaskAttempt
+        ).isEmpty();
+    }
+
+    /**
+     * 在当前事务中追加一条带 task attempt 的 Transcript。
+     */
+    private TranscriptEntry insertTranscript(
+            AgentTask task,
+            UUID stepId,
+            int taskAttempt,
+            TranscriptWrite write
+    ) {
+        long sequence = insertWithGeneratedKey(
+                """
+                INSERT INTO agent_transcript(
+                    public_id, thread_id, turn_id, task_id, task_attempt, step_id, entry_type,
+                    call_id, tool_name, success, provider_id, provider_protocol,
+                    provider_state_type, provider_state_replayable, content, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                statement -> {
+                    statement.setString(1, write.publicId().toString());
+                    statement.setString(2, task.threadId().toString());
+                    statement.setString(3, task.turnId().toString());
+                    statement.setString(4, task.id().toString());
+                    statement.setInt(5, taskAttempt);
+                    setNullableUuid(statement, 6, stepId);
+                    statement.setString(7, write.type().name());
+                    setNullableString(statement, 8, write.callId());
+                    setNullableString(statement, 9, write.toolName());
+                    setNullableBoolean(statement, 10, write.success());
+                    ProviderStateRef providerState = write.providerState();
+                    setNullableString(statement, 11,
+                            providerState == null ? null : providerState.providerId());
+                    setNullableString(statement, 12,
+                            providerState == null ? null : providerState.providerProtocol());
+                    setNullableString(statement, 13,
+                            providerState == null ? null : providerState.stateType());
+                    setNullableBoolean(statement, 14,
+                            providerState == null ? null : providerState.replayable());
+                    statement.setString(15, write.content());
+                    statement.setTimestamp(16, timestamp(write.createdAt()));
+                }
+        );
+        return new TranscriptEntry(
+                sequence, write.publicId(), task.threadId(), task.turnId(), task.id(), stepId,
+                write.type(), write.callId(), write.toolName(), write.success(),
+                write.providerState(), write.content(),
+                write.createdAt()
+        );
+    }
+
+    /**
+     * 在当前事务中追加一条带 task attempt 的生命周期 Item。
+     */
+    private AgentItem insertItem(
+            AgentTask task,
+            UUID stepId,
+            int taskAttempt,
+            ItemWrite write
+    ) {
+        long sequence = insertWithGeneratedKey(
+                """
+                INSERT INTO agent_item(
+                    public_id, thread_id, turn_id, task_id, task_attempt, step_id,
+                    item_type, payload, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                statement -> {
+                    statement.setString(1, write.publicId().toString());
+                    statement.setString(2, task.threadId().toString());
+                    statement.setString(3, task.turnId().toString());
+                    statement.setString(4, task.id().toString());
+                    statement.setInt(5, taskAttempt);
+                    setNullableUuid(statement, 6, stepId);
+                    statement.setString(7, write.type().name());
+                    statement.setString(8, write.payload());
+                    statement.setTimestamp(9, timestamp(write.createdAt()));
+                }
+        );
+        return new AgentItem(
+                sequence, write.publicId(), task.threadId(), task.turnId(), task.id(), stepId,
+                write.type(), write.payload(), write.createdAt()
+        );
+    }
+
+    /**
      * 写入一条待处理输入并返回数据库生成的全局顺序号。
      */
     private long insertInput(
             UUID publicId,
             UUID threadId,
             UUID targetTurnId,
+            UUID targetTaskId,
+            int taskAttempt,
             String content,
             boolean triggerTurn,
             Instant now
@@ -1301,16 +1998,19 @@ public final class MySqlAgentStateStore implements AgentStateStore {
         return insertWithGeneratedKey(
                 """
                 INSERT INTO agent_input_queue(
-                    public_id, thread_id, target_turn_id, content, trigger_turn, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    public_id, thread_id, target_turn_id, target_task_id, task_attempt,
+                    content, trigger_turn, processing_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
                 """,
                 statement -> {
                     statement.setString(1, publicId.toString());
                     statement.setString(2, threadId.toString());
-                    setNullableUuid(statement, 3, targetTurnId);
-                    statement.setString(4, content);
-                    statement.setBoolean(5, triggerTurn);
-                    statement.setTimestamp(6, timestamp(now));
+                    statement.setString(3, targetTurnId.toString());
+                    statement.setString(4, targetTaskId.toString());
+                    statement.setInt(5, taskAttempt);
+                    statement.setString(6, content);
+                    statement.setBoolean(7, triggerTurn);
+                    statement.setTimestamp(8, timestamp(now));
                 }
         );
     }
@@ -1344,6 +2044,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 execution.threadId().toString(),
                 execution.turnId().toString(),
                 execution.taskId().toString(),
+                execution.taskAttempt(),
                 execution.stepId().toString(),
                 execution.callIndex(),
                 execution.callId(),
@@ -1383,6 +2084,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 execution.threadId(),
                 execution.turnId(),
                 execution.taskId(),
+                execution.taskAttempt(),
                 execution.stepId(),
                 execution.callIndex(),
                 execution.callId(),
@@ -1405,43 +2107,17 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     }
 
     /**
-     * 把租约失效时仍处于运行状态的工具复制为副作用未知账本。
-     */
-    private static ToolExecutionRecord copyUnknown(ToolExecutionRecord execution, Instant now) {
-        return new ToolExecutionRecord(
-                execution.id(),
-                execution.threadId(),
-                execution.turnId(),
-                execution.taskId(),
-                execution.stepId(),
-                execution.callIndex(),
-                execution.callId(),
-                execution.toolName(),
-                execution.argumentsJson(),
-                execution.argumentsHash(),
-                execution.snapshotFingerprint(),
-                execution.workspaceRevision(),
-                execution.retryMode(),
-                ToolExecutionStatus.UNKNOWN,
-                execution.attempt(),
-                null,
-                null,
-                "PROCESS_RESTART",
-                "Tool was running when its task lease expired",
-                "FATAL",
-                execution.createdAt(),
-                now
-        );
-    }
-
-    /**
      * 返回读取任务完整持久化字段的基础查询语句。
      */
     private static String taskSelect() {
         return """
                 SELECT id, thread_id, turn_id, task_kind, status, provider_id, model_id,
+                       model_protocol, model_base_instructions,
+                       model_function_tools, model_parallel_tool_calls,
+                       model_strict_tool_schema, model_reasoning_state_replay,
+                       model_protocol_profile_fingerprint, model_provider_route_fingerprint,
                        max_steps, max_output_tokens, parallel_tool_calls,
-                       configuration_fingerprint, initial_workspace_revision,
+                       configuration_fingerprint,
                        attempt, last_completed_step, lease_owner, lease_expires_at,
                        created_at, updated_at
                 FROM agent_task
@@ -1466,7 +2142,8 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     private static String transcriptSelect() {
         return """
                 SELECT sequence_no, public_id, thread_id, turn_id, task_id, step_id,
-                       entry_type, call_id, tool_name, success, content, created_at
+                       entry_type, call_id, tool_name, success, provider_id, provider_protocol,
+                       provider_state_type, provider_state_replayable, content, created_at
                 FROM agent_transcript
                 """;
     }
@@ -1476,13 +2153,42 @@ public final class MySqlAgentStateStore implements AgentStateStore {
      */
     private static String toolExecutionSelect() {
         return """
-                SELECT id, thread_id, turn_id, task_id, step_id, call_index,
+                SELECT id, thread_id, turn_id, task_id, task_attempt, step_id, call_index,
                        call_id, tool_name, arguments_json,
                        arguments_hash, snapshot_fingerprint, workspace_revision,
                        retry_mode, status, attempt, success, output, error_code,
                        error_message, failure_kind, created_at, updated_at
                 FROM agent_tool_execution
                 """;
+    }
+
+    /** 返回读取 durable inbox 全部处理字段的基础查询。 */
+    private static String inputSelect() {
+        return """
+                SELECT sequence_no, public_id, thread_id, target_turn_id, target_task_id,
+                       task_attempt, content, trigger_turn, processing_status,
+                       claimed_at, applied_at, created_at
+                FROM agent_input_queue
+                """;
+    }
+
+    /**
+     * 按启动状态条件写的占位符顺序构造 JDBC 参数。
+     */
+    private static Object[] startTaskArguments(
+            Instant now,
+            UUID taskId,
+            int expectedTaskAttempt,
+            Set<TaskStatus> expectedStatuses
+    ) {
+        List<Object> arguments = new ArrayList<>();
+        arguments.add(timestamp(now));
+        arguments.add(taskId.toString());
+        arguments.add(expectedTaskAttempt);
+        expectedStatuses.stream().sorted(Comparator.comparing(Enum::name))
+                .map(Enum::name)
+                .forEach(arguments::add);
+        return arguments.toArray();
     }
 
     /**
@@ -1559,6 +2265,22 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     private static Boolean nullableBoolean(ResultSet resultSet, String column) throws SQLException {
         boolean value = resultSet.getBoolean(column);
         return resultSet.wasNull() ? null : value;
+    }
+
+    /**
+     * 从 Transcript 行恢复供应商状态归属；普通消息返回 {@code null}。
+     */
+    private static ProviderStateRef providerState(ResultSet resultSet) throws SQLException {
+        String providerId = resultSet.getString("provider_id");
+        if (providerId == null) {
+            return null;
+        }
+        return new ProviderStateRef(
+                providerId,
+                resultSet.getString("provider_protocol"),
+                resultSet.getString("provider_state_type"),
+                resultSet.getBoolean("provider_state_replayable")
+        );
     }
 
     /**

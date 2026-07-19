@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 保存带行号的文本文件读取结果和截断原因。
+ * 保存带行号的文本文件读取结果，以及输出字节、行数和定位扫描三类截断原因。
  */
 public record FileReadResult(
         String path,
@@ -12,7 +12,8 @@ public record FileReadResult(
         int endLine,
         List<String> numberedLines,
         boolean truncatedByBytes,
-        boolean truncatedByLines
+        boolean truncatedByLines,
+        boolean truncatedByScanBudget
 ) {
     /**
      * 校验文件路径、行号范围和不可变行集合。
@@ -41,6 +42,9 @@ public record FileReadResult(
         }
         if (truncatedByLines) {
             output.append("[文件内容达到行数上限；请继续读取后续行]\n");
+        }
+        if (truncatedByScanBudget) {
+            output.append("[定位目标行达到文件扫描上限；请缩小文件或调整系统扫描预算]\n");
         }
         return output.toString();
     }

@@ -21,7 +21,7 @@ import java.util.Objects;
 public final class ReadFileTool implements AgentTool {
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             "read_file",
-            "读取工作区内文本文件的指定行范围。拒绝二进制、敏感路径、绝对路径和符号链接。",
+            "读取工作区内文本文件的指定行范围。可在独立扫描预算内定位大文件后部行，拒绝二进制和敏感路径。",
             """
             {"type":"object","properties":{
               "path":{"type":"string","description":"相对于当前工作目录的文件路径"},
@@ -62,6 +62,8 @@ public final class ReadFileTool implements AgentTool {
 
     /**
      * 解析文件和行号参数，并返回带行号的有界文本。
+     *
+     * <p>输出字节预算与定位扫描预算分离，较大的 startLine 不会退化为仅搜索文件前缀。</p>
      *
      * @param call 模型工具调用
      * @param context 工具执行上下文

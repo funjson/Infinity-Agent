@@ -17,18 +17,18 @@ import java.time.Duration;
 import java.util.Objects;
 
 /**
- * 在工作区 UTF-8 文本文件中搜索普通文本或正则表达式。
+ * 在工作区 UTF-8 文本文件中搜索普通文本或 RE2 安全正则表达式。
  */
 public final class SearchTextTool implements AgentTool {
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             "search_text",
-            "在工作区文本文件中搜索内容，返回文件路径、行号和有界行文本。自动跳过二进制与敏感文件。",
+            "在工作区文本文件中搜索内容，返回文件路径、行号和有界行文本。正则采用线性时间 RE2 语义。",
             """
             {"type":"object","properties":{
               "query":{"type":"string"},
               "path":{"type":"string","description":"相对于当前工作目录的搜索目录，默认 ."},
               "caseSensitive":{"type":"boolean"},
-              "regex":{"type":"boolean"},
+              "regex":{"type":"boolean","description":"启用线性时间 RE2 语法；不支持反向引用和环视"},
               "maxResults":{"type":"integer","minimum":1,"maximum":100}
             },"required":["query"],"additionalProperties":false}
             """.replaceAll("\\s+", ""),

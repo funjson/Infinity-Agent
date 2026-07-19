@@ -24,6 +24,7 @@ import dev.infinityagent.tool.definition.ToolDefinition;
 import dev.infinityagent.tool.exception.ToolExecutionException;
 import dev.infinityagent.tool.exception.ToolFailureKind;
 import dev.infinityagent.tool.definition.ToolIdempotency;
+import dev.infinityagent.tool.definition.ToolParallelism;
 import dev.infinityagent.tool.execution.ToolResult;
 
 import java.time.Clock;
@@ -126,7 +127,8 @@ public final class ToolCallRuntime {
                     gate,
                     expectedWorkspaceRevision,
                     timing,
-                    cancellationSignal
+                    cancellationSignal,
+                    step.turn().parallelToolCalls()
             ));
             invocations.add(runningFuture(
                     future,
@@ -194,6 +196,7 @@ public final class ToolCallRuntime {
                         step.turn().threadId(),
                         step.turn().turnId(),
                         step.turn().taskId(),
+                        step.taskAttempt(),
                         step.stepId(),
                         callIndex,
                         call.callId(),
@@ -268,7 +271,8 @@ public final class ToolCallRuntime {
             ToolExecutionGate gate,
             AtomicReference<String> expectedWorkspaceRevision,
             InvocationTiming timing,
-            CancellationSignal cancellationSignal
+            CancellationSignal cancellationSignal,
+            boolean parallelToolCalls
     ) {
         ToolResult replay = terminalResult(execution, tool.definition());
         if (replay != null) {
@@ -277,7 +281,11 @@ public final class ToolCallRuntime {
 
         ToolDefinition definition = tool.definition();
         ToolExecutionGate.Permit permit = gate.acquire(
-                definition.parallelism(),
+                // Codex 只在模型和工具都允许并行时并发执行。供应商即使违反
+                // parallel_tool_calls=false 返回多个调用，Harness 仍必须串行兜底。
+                parallelToolCalls
+                        ? definition.parallelism()
+                        : ToolParallelism.EXCLUSIVE,
                 cancellationSignal
         );
         try {
@@ -337,6 +345,7 @@ public final class ToolCallRuntime {
                     step.turn().turnId(),
                     step.turn().taskId(),
                     step.stepId(),
+                    step.taskAttempt(),
                     AgentItemType.TOOL_STARTED,
                     EventPayloads.toolCall(
                             call.callId(),
@@ -386,15 +395,25 @@ public final class ToolCallRuntime {
                         expected.kind()
                 );
             } catch (CancellationRequestedException cancelled) {
-                ToolResult cancelledResult = ToolResult.cancelled(
-                        call.callId(),
-                        "Tool aborted by task cancellation"
-                );
-                persistTerminal(
+                // 此处已经跨过 RUNNING 派发边界。CancellationException 只表示本地
+                // 观察到取消，不能证明外部副作用没有发生，因此必须先将裁决固化为
+                // UNKNOWN。只有派发前取消或工具显式返回“已安全取消”时才使用 ABORTED。
+                ToolExecutionRecord unknown = copyExecution(
                         running,
+                        ToolExecutionStatus.UNKNOWN,
+                        running.attempt(),
+                        null,
+                        null,
+                        "TOOL_CANCELLED_AFTER_DISPATCH",
+                        "Tool cancellation was observed after dispatch; side effect is unknown",
+                        ToolFailureKind.CANCELLED.name(),
+                        clock.instant()
+                );
+                stateStore.compareAndSetToolExecution(
+                        running.taskId(),
+                        running.callId(),
                         Set.of(ToolExecutionStatus.RUNNING),
-                        cancelledResult,
-                        ToolExecutionStatus.ABORTED
+                        unknown
                 );
                 throw cancelled;
             } catch (RuntimeException unexpected) {
@@ -516,6 +535,7 @@ public final class ToolCallRuntime {
                 terminal.turnId(),
                 terminal.taskId(),
                 terminal.stepId(),
+                terminal.taskAttempt(),
                 itemType,
                 EventPayloads.toolResult(
                         terminal.callId(),
@@ -623,11 +643,13 @@ public final class ToolCallRuntime {
      * 因而不能覆盖中断流程已经写入的终态。</p>
      */
     private void cancelOutstanding(UUID taskId, List<InvocationFuture> invocations) {
-        invocations.forEach(InvocationFuture::cancel);
+        // 与 Codex 的“先裁决终态，再终止执行资源”原则一致：持久化账本必须先关闭，
+        // 否则被中断的工具线程可能抢先把晚到成功写入 RUNNING 记录。
         ToolAbortSummary summary = stateStore.closeOpenToolExecutionsForAbort(
                 taskId,
                 clock.instant()
         );
+        invocations.forEach(InvocationFuture::cancel);
         if (summary.abortedBeforeDispatch() > 0 || summary.unknownAfterDispatch() > 0) {
             LOGGER.warn(
                     "infinity.agent.tool.batch_cancelled",
@@ -670,6 +692,7 @@ public final class ToolCallRuntime {
                 source.threadId(),
                 source.turnId(),
                 source.taskId(),
+                source.taskAttempt(),
                 source.stepId(),
                 source.callIndex(),
                 source.callId(),
@@ -923,7 +946,6 @@ public final class ToolCallRuntime {
          * @return 幂等工具的超时结果
          */
         private ToolResult timeout() {
-            future.cancel(true);
             ToolResult timedOut = ToolResult.modelVisibleFailure(
                     execution.callId(),
                     "TOOL_TIMEOUT",
@@ -947,6 +969,9 @@ public final class ToolCallRuntime {
                         Set.of(ToolExecutionStatus.RUNNING),
                         unknown
                 );
+                // UNKNOWN 已经成为持久化事实后才请求中断本地执行。Future.cancel(true)
+                // 仅是协作式线程中断，不能作为外部副作用已经停止的证明。
+                future.cancel(true);
                 if (persisted) {
                     throw new ReconciliationRequiredException(
                             "Timed out non-idempotent tool requires reconciliation: "
@@ -967,6 +992,8 @@ public final class ToolCallRuntime {
                     timedOut,
                     ToolExecutionStatus.FAILED
             );
+            // 对幂等工具同样先保存超时裁决，再释放本地执行资源，避免晚到成功覆盖。
+            future.cancel(true);
             return persisted
                     ? timedOut
                     : resolvedResult(

@@ -1,13 +1,21 @@
 package dev.infinityagent.controlplane.api;
 
+import dev.infinityagent.controlplane.api.error.ModelNotRegisteredException;
 import dev.infinityagent.controlplane.api.error.TaskNotFoundException;
 import dev.infinityagent.controlplane.api.error.ThreadNotFoundException;
+import dev.infinityagent.logging.AgentLogContext;
+import dev.infinityagent.logging.InfinityLogger;
+import dev.infinityagent.runtime.exception.UserInputRejectedException;
+import dev.infinityagent.workspace.path.WorkspaceAccessException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.NoHandlerFoundException;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -16,6 +24,7 @@ import java.util.concurrent.RejectedExecutionException;
  */
 @RestControllerAdvice
 public class ApiExceptionHandler {
+    private static final InfinityLogger LOGGER = InfinityLogger.getLogger(ApiExceptionHandler.class);
 
     /**
      * 将 Thread 不存在异常转换为标准的 404 响应。
@@ -26,7 +35,7 @@ public class ApiExceptionHandler {
     @ExceptionHandler(ThreadNotFoundException.class)
     @ResponseStatus(HttpStatus.NOT_FOUND)
     Map<String, Object> handleThreadNotFound(ThreadNotFoundException exception) {
-        return error("THREAD_NOT_FOUND", exception.getMessage());
+        return error("THREAD_NOT_FOUND", "Agent Thread 不存在");
     }
 
     /**
@@ -38,19 +47,104 @@ public class ApiExceptionHandler {
     @ExceptionHandler(TaskNotFoundException.class)
     @ResponseStatus(HttpStatus.NOT_FOUND)
     Map<String, Object> handleTaskNotFound(TaskNotFoundException exception) {
-        return error("TASK_NOT_FOUND", exception.getMessage());
+        return error("TASK_NOT_FOUND", "Agent Task 不存在");
     }
 
     /**
-     * 将参数校验和领域前置条件错误转换为 400 响应。
+     * 将不存在的 HTTP 路由转换为稳定 404，避免被通用异常收口为服务故障。
      *
-     * @param exception 参数校验异常
-     * @return 稳定的错误码和安全错误说明
+     * @param exception Spring MVC 无匹配处理器异常
+     * @return 固定路由不存在错误
      */
-    @ExceptionHandler({IllegalArgumentException.class, MethodArgumentNotValidException.class})
+    @ExceptionHandler(NoHandlerFoundException.class)
+    @ResponseStatus(HttpStatus.NOT_FOUND)
+    Map<String, Object> handleRouteNotFound(NoHandlerFoundException exception) {
+        return error("ROUTE_NOT_FOUND", "请求的接口不存在");
+    }
+
+    /**
+     * 将统一输入命令拒绝转换为 Codex 风格稳定错误，并只返回字符统计。
+     *
+     * @param exception 不包含用户正文的输入拒绝异常
+     * @return 包含错误码、最大字符数和实际字符数的安全载荷
+     */
+    @ExceptionHandler(UserInputRejectedException.class)
     @ResponseStatus(HttpStatus.BAD_REQUEST)
-    Map<String, Object> handleBadRequest(Exception exception) {
-        return error("BAD_REQUEST", exception.getMessage());
+    Map<String, Object> handleUserInputRejected(UserInputRejectedException exception) {
+        LOGGER.warn(
+                "infinity.agent.api.input_rejected",
+                AgentLogContext.empty(),
+                "code=" + exception.errorCode()
+                        + " actual_chars=" + exception.actualCharacters()
+                        + " max_chars=" + exception.maximumCharacters()
+        );
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("code", exception.errorCode());
+        payload.put("message", exception.getMessage());
+        payload.put("max_chars", exception.maximumCharacters());
+        payload.put("actual_chars", exception.actualCharacters());
+        return Map.copyOf(payload);
+    }
+
+    /**
+     * 将未登记的精确模型引用转换为稳定 400 响应。
+     *
+     * @param exception 精确模型目录拒绝异常
+     * @return 不包含供应商异常正文的错误载荷
+     */
+    @ExceptionHandler(ModelNotRegisteredException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    Map<String, Object> handleModelNotRegistered(ModelNotRegisteredException exception) {
+        LOGGER.warn(
+                "infinity.agent.api.model_rejected",
+                AgentLogContext.empty(),
+                "registered=false"
+        );
+        return error("MODEL_NOT_REGISTERED", "请求的模型未登记");
+    }
+
+    /**
+     * 将工作区注册表和路径安全边界拒绝转换为稳定 400 响应。
+     *
+     * @param exception 工作区安全异常
+     * @return 包含稳定失败分类且不暴露宿主机路径的错误载荷
+     */
+    @ExceptionHandler(WorkspaceAccessException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    Map<String, Object> handleWorkspaceRejected(WorkspaceAccessException exception) {
+        LOGGER.warn(
+                "infinity.agent.api.workspace_rejected",
+                AgentLogContext.empty(),
+                "reason=" + exception.failure().name()
+        );
+        return Map.of(
+                "code", "WORKSPACE_REJECTED",
+                "message", "工作区选择不符合安全边界",
+                "reason", exception.failure().name()
+        );
+    }
+
+    /**
+     * 将 Bean Validation、JSON 解析和普通参数错误转换为固定 400 响应。
+     *
+     * <p>异常消息可能包含字段值、解析位置或内部类型，因此不能直接回传。</p>
+     *
+     * @param exception 请求格式或普通参数异常
+     * @return 固定且不泄露输入正文的错误载荷
+     */
+    @ExceptionHandler({
+            IllegalArgumentException.class,
+            MethodArgumentNotValidException.class,
+            HttpMessageNotReadableException.class
+    })
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    Map<String, Object> handleInvalidRequest(Exception exception) {
+        LOGGER.warn(
+                "infinity.agent.api.request_rejected",
+                AgentLogContext.empty(),
+                "reason=" + exception.getClass().getSimpleName()
+        );
+        return error("INVALID_REQUEST", "请求参数不合法");
     }
 
     /**
@@ -62,7 +156,12 @@ public class ApiExceptionHandler {
     @ExceptionHandler(RejectedExecutionException.class)
     @ResponseStatus(HttpStatus.TOO_MANY_REQUESTS)
     Map<String, Object> handleBackpressure(RejectedExecutionException exception) {
-        return error("AGENT_CAPACITY_EXHAUSTED", exception.getMessage());
+        LOGGER.warn(
+                "infinity.agent.api.capacity_exhausted",
+                AgentLogContext.empty(),
+                "capacityAvailable=false"
+        );
+        return error("AGENT_CAPACITY_EXHAUSTED", "Agent 当前容量已满，请稍后重试");
     }
 
     /**
@@ -74,7 +173,29 @@ public class ApiExceptionHandler {
     @ExceptionHandler(IllegalStateException.class)
     @ResponseStatus(HttpStatus.CONFLICT)
     Map<String, Object> handleConflict(IllegalStateException exception) {
-        return error("CONFLICT", exception.getMessage());
+        LOGGER.warn(
+                "infinity.agent.api.thread_state_conflict",
+                AgentLogContext.empty(),
+                "conflict=true"
+        );
+        return error("THREAD_STATE_CONFLICT", "Agent Thread 当前状态不允许该操作");
+    }
+
+    /**
+     * 将未分类异常收口为固定 500 响应，并只在日志中记录异常类型。
+     *
+     * @param exception 未分类异常
+     * @return 不包含异常消息或堆栈的错误载荷
+     */
+    @ExceptionHandler(Exception.class)
+    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+    Map<String, Object> handleUnexpected(Exception exception) {
+        LOGGER.error(
+                "infinity.agent.api.unexpected_failure",
+                AgentLogContext.empty(),
+                exception
+        );
+        return error("INTERNAL_ERROR", "服务暂时无法处理该请求");
     }
 
     /**

@@ -8,12 +8,23 @@ import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
 import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.exception.FatalToolExecutionException;
 import dev.infinityagent.runtime.exception.MaximumStepsExceededException;
+import dev.infinityagent.runtime.exception.ModelConfigurationDriftException;
+import dev.infinityagent.runtime.exception.ModelResponseTerminatedException;
 import dev.infinityagent.runtime.exception.ReconciliationRequiredException;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
 import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.store.FinalResponseFinalization;
+import dev.infinityagent.runtime.store.ItemWrite;
+import dev.infinityagent.runtime.store.ModelResponseFailureFinalization;
+import dev.infinityagent.runtime.store.TaskFinalization;
+import dev.infinityagent.runtime.store.TaskFinalizationOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionOutcome;
+import dev.infinityagent.runtime.store.TaskInterruptionRequest;
+import dev.infinityagent.runtime.store.TranscriptWrite;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
 import dev.infinityagent.domain.transcript.AgentItemType;
+import dev.infinityagent.domain.task.AgentStep;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.turn.AgentTurn;
@@ -25,6 +36,8 @@ import dev.infinityagent.domain.thread.ThreadStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.model.exception.ModelException;
+import dev.infinityagent.model.info.ModelInfoCatalog;
+import dev.infinityagent.runtime.model.TurnModelSnapshotResolver;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -42,22 +55,18 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class AgentHarness {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(AgentHarness.class);
     private static final String INTERRUPTION_MARKER =
-            "上一次执行已被中断。请重新检查仓库状态；除非存在明确的工具结果，"
-                    + "否则不要假设中断时仍在执行的命令已经完成。";
+            "<turn_aborted>\n"
+                    + "用户主动中断了上一次执行。中断时正在运行的工具或命令可能仍在后台继续，"
+                    + "也可能只完成了部分操作；请重新检查仓库和外部状态，不要假设它们已成功或完全停止。\n"
+                    + "</turn_aborted>";
     private static final Set<TaskStatus> STARTABLE = Set.of(
             TaskStatus.CREATED,
             TaskStatus.QUEUED,
             TaskStatus.RECOVERING
     );
-    private static final Set<TaskStatus> INTERRUPTIBLE = Set.of(
-            TaskStatus.CREATED,
-            TaskStatus.QUEUED,
-            TaskStatus.RUNNING,
-            TaskStatus.RECOVERING
-    );
-
     private final AgentStateStore stateStore;
     private final StepContextFactory stepContextFactory;
+    private final TurnModelSnapshotResolver modelSnapshotResolver;
     private final ModelInvocationRuntime modelRuntime;
     private final ToolCallRuntime toolRuntime;
     private final Clock clock;
@@ -76,6 +85,7 @@ public final class AgentHarness {
     public AgentHarness(
             AgentStateStore stateStore,
             StepContextFactory stepContextFactory,
+            ModelInfoCatalog modelInfoCatalog,
             ModelInvocationRuntime modelRuntime,
             ToolCallRuntime toolRuntime,
             Clock clock,
@@ -86,6 +96,10 @@ public final class AgentHarness {
                 stepContextFactory,
                 "stepContextFactory must not be null"
         );
+        this.modelSnapshotResolver = new TurnModelSnapshotResolver(Objects.requireNonNull(
+                modelInfoCatalog,
+                "modelInfoCatalog must not be null"
+        ));
         this.modelRuntime = Objects.requireNonNull(modelRuntime, "modelRuntime must not be null");
         this.toolRuntime = Objects.requireNonNull(toolRuntime, "toolRuntime must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -136,24 +150,39 @@ public final class AgentHarness {
                 task.id(),
                 stateStore,
                 stepContextFactory,
+                modelSnapshotResolver,
                 modelRuntime,
                 toolRuntime,
                 clock
         );
         try {
-            SessionTaskResult result = implementation.run(context, cancellationSignal);
-            // SessionTask 可能刚返回时才收到取消信号。终结前再次检查可以避免
-            // “用户已中断，但任务仍写成成功”的完成/中断竞态。
-            if (cancellationSignal.isCancellationRequested()) {
-                TaskAbortReason reason = cancellationReason(cancellationSignal);
-                implementation.abort(context, reason);
-                return abort(task.id(), reason);
+            while (true) {
+                SessionTaskResult result = implementation.run(context, cancellationSignal);
+                // SessionTask 可能刚返回时才收到取消信号。终结前再次检查可以避免
+                // “用户已中断，但任务仍写成成功”的完成/中断竞态。
+                if (cancellationSignal.isCancellationRequested()) {
+                    TaskAbortReason reason = cancellationReason(cancellationSignal);
+                    implementation.abort(context, reason);
+                    return abort(task.id(), reason);
+                }
+                RunTurnResult completed = complete(task.id(), result);
+                if (completed != null) {
+                    return completed;
+                }
+                // 成功终结事务与 Steer 入队共享 Thread 行锁。返回 null 表示终结事务
+                // 观察到了新输入，SessionTask 必须回到下一采样安全点继续同一 Turn。
             }
-            return complete(task.id(), result.finalText());
         } catch (CancellationRequestedException cancelled) {
             TaskAbortReason reason = cancellationReason(cancellationSignal);
             implementation.abort(context, reason);
             return abort(task.id(), reason);
+        } catch (ModelResponseTerminatedException terminated) {
+            // 模型已经返回非正常终态时，取消请求仍具有更高优先级；否则由 Harness
+            // 一次提交安全输出、FAILED Step 与 Task/Turn/Thread，消除恢复重采样窗口。
+            if (cancellationSignal.isCancellationRequested()) {
+                return abort(task.id(), cancellationReason(cancellationSignal));
+            }
+            return failModelResponse(task.id(), terminated);
         } catch (ReconciliationRequiredException reconciliation) {
             // 如果同时发生用户中断，显式中断优先于对账状态；否则必须阻断自动恢复，
             // 由人工确认非幂等工具是否已经产生外部副作用。
@@ -203,38 +232,23 @@ public final class AgentHarness {
             AgentThread thread,
             Instant now
     ) {
-        boolean transitioned = stateStore.compareAndSetTaskStatus(
+        boolean transitioned = stateStore.startTaskAttempt(
                 task.id(),
+                task.attempt(),
                 STARTABLE,
-                TaskStatus.RUNNING,
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TASK_STARTED,
+                        EventPayloads.task(task.id(), TaskStatus.RUNNING.name(), task.attempt()), now
+                ),
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TURN_STARTED,
+                        EventPayloads.turnStarted(task.id(), task.attempt() > 1), now
+                ),
                 now
         );
         if (!transitioned) {
             return false;
         }
-        // Task CAS 成功后再推进上层聚合状态，避免没有执行权的节点写入运行事件。
-        stateStore.updateTurnStatus(turn.id(), TurnStatus.RUNNING, now);
-        stateStore.updateThreadStatus(thread.id(), ThreadStatus.RUNNING, now);
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                thread.id(),
-                turn.id(),
-                task.id(),
-                null,
-                AgentItemType.TASK_STARTED,
-                EventPayloads.task(task.id(), TaskStatus.RUNNING.name(), task.attempt()),
-                now
-        );
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                thread.id(),
-                turn.id(),
-                task.id(),
-                null,
-                AgentItemType.TURN_STARTED,
-                EventPayloads.turnStarted(task.id(), task.attempt() > 1),
-                now
-        );
         LOGGER.info(
                 "infinity.agent.task.started",
                 thread.id(),
@@ -250,7 +264,7 @@ public final class AgentHarness {
      *
      * <p>进程内锁减少同一 JVM 的竞争，持久化 CAS 才是跨 JVM 的最终裁决。</p>
      */
-    private RunTurnResult complete(UUID taskId, String finalText) {
+    private RunTurnResult complete(UUID taskId, SessionTaskResult result) {
         synchronized (finalizationLock(taskId)) {
             AgentTask task = requireTask(taskId);
             // 中断请求一旦已经持久化，就不能被稍后到达的成功结果覆盖。
@@ -258,30 +272,57 @@ public final class AgentHarness {
                 return abortInsideLock(task, TaskAbortReason.USER_INTERRUPTED);
             }
             if (task.status().isTerminal()) {
-                return currentResult(task, finalText, "");
+                return currentResult(task, result.finalText(), "");
             }
             Instant now = clock.instant();
-            boolean won = stateStore.compareAndSetTaskStatus(
-                    taskId,
-                    Set.of(TaskStatus.RUNNING),
-                    TaskStatus.COMPLETED,
-                    now
-            );
-            if (!won) {
-                return currentResult(requireTask(taskId), finalText, "");
+            AgentStep finalStep = stateStore.findStep(result.finalStepId()).orElse(null);
+            if (finalStep == null || !finalStep.taskId().equals(task.id())) {
+                throw new IllegalStateException("最终响应对应的 FINAL_READY Step 不存在");
             }
-            stateStore.updateTurnStatus(task.turnId(), TurnStatus.COMPLETED, now);
-            stateStore.updateThreadStatus(task.threadId(), ThreadStatus.IDLE, now);
-            stateStore.appendItem(
-                    UUID.randomUUID(),
-                    task.threadId(),
-                    task.turnId(),
-                    task.id(),
-                    null,
-                    AgentItemType.TURN_COMPLETED,
-                    EventPayloads.text("status", TurnStatus.COMPLETED.name()),
-                    now
+            TaskFinalizationOutcome outcome = stateStore.finalizeFinalResponse(
+                    new FinalResponseFinalization(
+                            task.id(),
+                            task.attempt(),
+                            finalStep.id(),
+                            new ItemWrite(
+                                    UUID.randomUUID(), AgentItemType.STEP_COMPLETED,
+                                    EventPayloads.step(
+                                            finalStep.sequence(),
+                                            finalStep.taskAttempt(),
+                                            finalStep.snapshotFingerprint()
+                                    ),
+                                    now
+                            ),
+                            new ItemWrite(
+                                    UUID.randomUUID(), AgentItemType.TURN_COMPLETED,
+                                    EventPayloads.text(
+                                            "status", TurnStatus.COMPLETED.name()
+                                    ),
+                                    now
+                            ),
+                            now
+                    )
             );
+            if (outcome == TaskFinalizationOutcome.INPUT_PENDING) {
+                LOGGER.info(
+                        "infinity.agent.final_response.input_pending",
+                        task.threadId(),
+                        task.turnId(),
+                        task.id(),
+                        "step=" + finalStep.sequence() + " attempt=" + task.attempt()
+                );
+                return null;
+            }
+            if (outcome != TaskFinalizationOutcome.FINALIZED) {
+                LOGGER.warn(
+                        "infinity.agent.final_response.lost_race",
+                        task.threadId(),
+                        task.turnId(),
+                        task.id(),
+                        "step=" + finalStep.sequence() + " attempt=" + task.attempt()
+                );
+                return currentResult(requireTask(taskId), result.finalText(), "");
+            }
             LOGGER.info(
                     "infinity.agent.task.completed",
                     task.threadId(),
@@ -297,7 +338,7 @@ public final class AgentHarness {
                     TurnStatus.COMPLETED,
                     TaskStatus.COMPLETED,
                     false,
-                    finalText,
+                    result.finalText(),
                     ""
             );
         }
@@ -319,8 +360,9 @@ public final class AgentHarness {
     /**
      * 在持有任务终结锁时关闭开放工具账本并写入 ABORTED 终态。
      *
-     * <p>该方法仍使用持久化 CAS 作为跨 JVM 的最终裁决，本地锁只减少当前进程内
-     * 重复执行收尾逻辑的概率，不能替代数据库原子更新。</p>
+     * <p>该方法先通过统一 Store 命令原子提交 INTERRUPTING 与取消请求 Item，再使用
+     * 持久化 CAS 收口终态。本地锁只减少当前进程内重复执行收尾逻辑的概率，不能替代
+     * task attempt fencing 或数据库原子更新。</p>
      *
      * @param task 当前持久化任务
      * @param reason 中断原因
@@ -333,16 +375,20 @@ public final class AgentHarness {
                     : task.status().name());
         }
         Instant now = clock.instant();
-        if (task.status() != TaskStatus.INTERRUPTING) {
-            boolean interrupting = stateStore.compareAndSetTaskStatus(
-                    task.id(),
-                    INTERRUPTIBLE,
-                    TaskStatus.INTERRUPTING,
-                    now
-            );
-            if (!interrupting) {
-                return currentResult(requireTask(task.id()), "", "TURN_INTERRUPTED");
-            }
+        TaskInterruptionOutcome interruption = stateStore.requestTaskInterruption(
+                new TaskInterruptionRequest(
+                        task.id(),
+                        task.attempt(),
+                        new ItemWrite(
+                                UUID.randomUUID(),
+                                AgentItemType.TASK_CANCELLATION_REQUESTED,
+                                EventPayloads.cancellationRequested(reason, "HARNESS_FINALIZATION"),
+                                now
+                        )
+                )
+        );
+        if (interruption == TaskInterruptionOutcome.LOST_RACE) {
+            return currentResult(requireTask(task.id()), "", "TURN_INTERRUPTED");
         }
 
         // 在任务进入终态前关闭派发边界两侧的工具账本。
@@ -353,42 +399,25 @@ public final class AgentHarness {
                 now
         );
 
-        // 中断标记必须先于终态事件持久化，并且对模型可见。
-        // 后续轮次不能因为进程已经重启，就推断先前执行中的命令已经成功完成。
-        stateStore.appendTranscript(
-                UUID.randomUUID(),
-                task.threadId(),
-                task.turnId(),
-                task.id(),
-                null,
-                TranscriptEntryType.DEVELOPER,
-                null,
-                null,
-                null,
-                INTERRUPTION_MARKER,
+        // 中断标记、Task/Turn/Thread 终态和中断 Item 在同一事务中提交。
+        // CONTEXT 对应 Codex 的环境上下文片段，不把 Runtime 事实提升为开发者指令。
+        TaskFinalizationOutcome outcome = stateStore.finalizeTask(new TaskFinalization(
+                task.id(), task.attempt(), Set.of(TaskStatus.INTERRUPTING),
+                TaskStatus.ABORTED, TurnStatus.ABORTED, ThreadStatus.IDLE,
+                new TranscriptWrite(
+                        UUID.randomUUID(), TranscriptEntryType.CONTEXT, null, null, null,
+                        INTERRUPTION_MARKER, now
+                ),
+                new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TURN_INTERRUPTED,
+                        EventPayloads.interruption(reason, INTERRUPTION_MARKER), now
+                ),
+                false,
                 now
-        );
-        boolean finalized = stateStore.compareAndSetTaskStatus(
-                task.id(),
-                Set.of(TaskStatus.INTERRUPTING),
-                TaskStatus.ABORTED,
-                now
-        );
-        if (!finalized) {
+        ));
+        if (outcome != TaskFinalizationOutcome.FINALIZED) {
             return currentResult(requireTask(task.id()), "", "TURN_INTERRUPTED");
         }
-        stateStore.updateTurnStatus(task.turnId(), TurnStatus.ABORTED, now);
-        stateStore.updateThreadStatus(task.threadId(), ThreadStatus.IDLE, now);
-        stateStore.appendItem(
-                UUID.randomUUID(),
-                task.threadId(),
-                task.turnId(),
-                task.id(),
-                null,
-                AgentItemType.TURN_INTERRUPTED,
-                EventPayloads.interruption(reason, INTERRUPTION_MARKER),
-                now
-        );
         LOGGER.warn(
                 "infinity.agent.task.interrupted",
                 task.threadId(),
@@ -425,27 +454,22 @@ public final class AgentHarness {
                     task.id(),
                     now
             );
-            boolean won = stateStore.compareAndSetTaskStatus(
-                    task.id(),
-                    Set.of(TaskStatus.RUNNING),
+            TaskFinalizationOutcome outcome = stateStore.finalizeTask(new TaskFinalization(
+                    task.id(), task.attempt(), Set.of(TaskStatus.RUNNING),
                     TaskStatus.RECONCILIATION_REQUIRED,
+                    TurnStatus.RECONCILIATION_REQUIRED,
+                    ThreadStatus.FAILED,
+                    null,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.RECOVERY_BLOCKED,
+                            EventPayloads.error("RECONCILIATION_REQUIRED", safe(message)), now
+                    ),
+                    false,
                     now
-            );
-            if (!won) {
+            ));
+            if (outcome != TaskFinalizationOutcome.FINALIZED) {
                 return currentResult(requireTask(taskId), "", "RECONCILIATION_REQUIRED");
             }
-            stateStore.updateTurnStatus(task.turnId(), TurnStatus.RECONCILIATION_REQUIRED, now);
-            stateStore.updateThreadStatus(task.threadId(), ThreadStatus.FAILED, now);
-            stateStore.appendItem(
-                    UUID.randomUUID(),
-                    task.threadId(),
-                    task.turnId(),
-                    task.id(),
-                    null,
-                    AgentItemType.RECOVERY_BLOCKED,
-                    EventPayloads.error("RECONCILIATION_REQUIRED", safe(message)),
-                    now
-            );
             LOGGER.warn(
                     "infinity.agent.task.reconciliation_required",
                     task.threadId(),
@@ -483,27 +507,20 @@ public final class AgentHarness {
                     task.id(),
                     now
             );
-            boolean won = stateStore.compareAndSetTaskStatus(
-                    task.id(),
-                    Set.of(TaskStatus.RUNNING),
-                    TaskStatus.FAILED,
+            TaskFinalizationOutcome outcome = stateStore.finalizeTask(new TaskFinalization(
+                    task.id(), task.attempt(), Set.of(TaskStatus.RUNNING),
+                    TaskStatus.FAILED, TurnStatus.FAILED, ThreadStatus.FAILED,
+                    null,
+                    new ItemWrite(
+                            UUID.randomUUID(), AgentItemType.ERROR,
+                            EventPayloads.error(errorCode, runtimeErrorMessage(failure)), now
+                    ),
+                    false,
                     now
-            );
-            if (!won) {
+            ));
+            if (outcome != TaskFinalizationOutcome.FINALIZED) {
                 return currentResult(requireTask(taskId), "", errorCode);
             }
-            stateStore.updateTurnStatus(task.turnId(), TurnStatus.FAILED, now);
-            stateStore.updateThreadStatus(task.threadId(), ThreadStatus.FAILED, now);
-            stateStore.appendItem(
-                    UUID.randomUUID(),
-                    task.threadId(),
-                    task.turnId(),
-                    task.id(),
-                    null,
-                    AgentItemType.ERROR,
-                    EventPayloads.error(errorCode, runtimeErrorMessage(failure)),
-                    now
-            );
             LOGGER.warn(
                     "infinity.agent.task.open_tools_closed_on_failure",
                     task.threadId(),
@@ -527,12 +544,87 @@ public final class AgentHarness {
     }
 
     /**
+     * 原子保存非正常模型响应的安全完成项，并终结任务聚合。
+     *
+     * <p>该路径不调用普通 {@link #fail(UUID, RuntimeException)}，因为后者只收口任务，
+     * 无法保证模型输出与 FAILED Step 在相同事务中提交。</p>
+     */
+    private RunTurnResult failModelResponse(
+            UUID taskId,
+            ModelResponseTerminatedException terminated
+    ) {
+        synchronized (finalizationLock(taskId)) {
+            AgentTask task = requireTask(taskId);
+            if (task.status() == TaskStatus.INTERRUPTING) {
+                return abortInsideLock(task, TaskAbortReason.USER_INTERRUPTED);
+            }
+            if (task.status().isTerminal()) {
+                return currentResult(task, "", terminated.errorCode());
+            }
+            TaskFinalizationOutcome outcome = stateStore.finalizeModelResponseFailure(
+                    new ModelResponseFailureFinalization(
+                            task.id(),
+                            task.attempt(),
+                            terminated.stepId(),
+                            dev.infinityagent.domain.task.StepStatus.MODEL_RUNNING,
+                            terminated.transcripts(),
+                            terminated.items(),
+                            new ItemWrite(
+                                    UUID.randomUUID(),
+                                    AgentItemType.ERROR,
+                                    EventPayloads.error(
+                                            terminated.errorCode(),
+                                            terminated.safeMessage()
+                                    ),
+                                    terminated.terminatedAt()
+                            ),
+                            terminated.terminatedAt()
+                    )
+            );
+            if (outcome != TaskFinalizationOutcome.FINALIZED) {
+                AgentTask latest = requireTask(taskId);
+                if (latest.status() == TaskStatus.INTERRUPTING) {
+                    return abortInsideLock(latest, TaskAbortReason.USER_INTERRUPTED);
+                }
+                return currentResult(latest, "", terminated.errorCode());
+            }
+            LOGGER.warn(
+                    "infinity.agent.model.response_failure_finalized",
+                    task.threadId(),
+                    task.turnId(),
+                    task.id(),
+                    "stepId=" + terminated.stepId()
+                            + " errorCode=" + terminated.errorCode()
+                            + " transcriptItems=" + terminated.transcripts().size()
+                            + " observationItems=" + terminated.items().size()
+            );
+            return new RunTurnResult(
+                    task.threadId(),
+                    task.turnId(),
+                    task.id(),
+                    ThreadStatus.FAILED,
+                    TurnStatus.FAILED,
+                    TaskStatus.FAILED,
+                    false,
+                    "",
+                    terminated.errorCode()
+            );
+        }
+    }
+
+    /**
      * 将内部异常映射为稳定错误码，避免控制面依赖具体异常类名。
      *
      * @param failure Runtime 异常
      * @return 稳定错误码
      */
     private static String runtimeErrorCode(RuntimeException failure) {
+        if (failure instanceof ModelConfigurationDriftException) {
+            return "MODEL_CONFIGURATION_DRIFT";
+        }
+        if (failure instanceof ModelResponseTerminatedException terminated) {
+            return terminated.errorCode();
+        }
         if (failure instanceof ModelException modelFailure) {
             return "MODEL_" + modelFailure.kind().name();
         }
@@ -549,6 +641,12 @@ public final class AgentHarness {
      * 生成稳定且可安全返回给客户端的错误说明，不持久化供应商响应正文或工具数据。
      */
     private static String runtimeErrorMessage(RuntimeException failure) {
+        if (failure instanceof ModelConfigurationDriftException drift) {
+            return "Model configuration drift: " + drift.driftKind().name();
+        }
+        if (failure instanceof ModelResponseTerminatedException terminated) {
+            return terminated.safeMessage();
+        }
         if (failure instanceof ModelException modelFailure) {
             return "Model invocation failed: " + modelFailure.kind().name();
         }

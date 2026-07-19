@@ -12,6 +12,7 @@ public record ToolExecutionRecord(
         UUID threadId,
         UUID turnId,
         UUID taskId,
+        int taskAttempt,
         UUID stepId,
         int callIndex,
         String callId,
@@ -53,8 +54,8 @@ public record ToolExecutionRecord(
         if (callIndex < 0) {
             throw new IllegalArgumentException("callIndex must be non-negative");
         }
-        if (attempt < 1) {
-            throw new IllegalArgumentException("attempt must be positive");
+        if (taskAttempt < 1 || attempt < 1) {
+            throw new IllegalArgumentException("taskAttempt and attempt must be positive");
         }
     }
 

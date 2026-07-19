@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证阶段四 MySQL 工作区与 Context Snapshot 的静态持久化契约。"""
+"""验证 S4.1 MySQL Context 与 Runtime durability 的静态持久化契约。"""
 from pathlib import Path
 import sys
 
@@ -32,11 +32,26 @@ def main() -> int:
         ],
     )
     require(
+        ROOT / "store-mysql/src/main/resources/db/migration/V5__harden_runtime_durability.sql",
+        [
+            "active_task_id",
+            "migration_v5_active_task_guard",
+            "task_attempt",
+            "target_task_id",
+            "processing_status",
+            "fk_agent_input_target_task",
+        ],
+    )
+    require(
         ROOT / "store-mysql/src/main/java/dev/infinityagent/store/mysql/repository/MySqlAgentStateStore.java",
         [
-            "saveWorldStateSnapshot",
+            "prepareModelStep",
+            "saveWorldStateSnapshotInternal",
             "findWorldStateSnapshot",
             "findLatestCompletedWorldStateSnapshot",
+            "createActiveTask",
+            "startTaskAttempt",
+            "finalizeTask",
             "workspace_id",
             "working_directory",
         ],
@@ -45,12 +60,15 @@ def main() -> int:
         ROOT / "store-mysql/src/test/java/dev/infinityagent/store/mysql/MySqlAgentStateStoreIT.java",
         [
             "WorkspaceRef workspaceRef",
-            "saveWorldStateSnapshot",
+            "prepareModelStep",
             "findWorldStateSnapshot",
             "findLatestCompletedWorldStateSnapshot",
+            "createActiveTask(activeTaskCreation",
+            "TaskFinalizationOutcome.FINALIZED",
+            "active_task_id IS NOT NULL",
         ],
     )
-    print("S4 MYSQL CONTEXT CONTRACT PASSED")
+    print("S4.1 MYSQL STATIC CONTRACT PASSED")
     return 0
 
 
@@ -58,5 +76,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except AssertionError as failure:
-        print(f"S4 MYSQL CONTEXT CONTRACT FAILED: {failure}", file=sys.stderr)
+        print(f"S4.1 MYSQL STATIC CONTRACT FAILED: {failure}", file=sys.stderr)
         raise SystemExit(1)

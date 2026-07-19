@@ -124,7 +124,7 @@ public final class WorkspaceRegistry {
             }
             String normalizedRelative = root.equals(real)
                     ? "."
-                    : root.relativize(real).toString();
+                    : root.relativize(real).toString().replace('\\', '/');
             return new WorkspaceDescriptor(definition.workspaceId(), root, real, normalizedRelative);
         } catch (IOException failure) {
             throw new WorkspaceAccessException(

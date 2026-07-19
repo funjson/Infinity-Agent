@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,11 +18,11 @@ class OpenAiProviderConfigTest {
                 ModelProtocol.OPENAI_RESPONSES,
                 "https:" + "/" + "/api.openai.com/v1/",
                 "secret-value",
-                Duration.ofSeconds(30),
-                true
+                Duration.ofSeconds(30)
         );
 
         assertFalse(config.toString().contains("secret-value"));
+        assertFalse(config.toString().contains("api.openai.com"));
         assertTrue(config.toString().contains("apiKey=***"));
         assertTrue(config.baseUrl().endsWith("/v1"));
     }
@@ -33,8 +34,39 @@ class OpenAiProviderConfigTest {
                 ModelProtocol.FAKE,
                 "http:" + "/" + "/localhost",
                 "token",
-                Duration.ofSeconds(30),
-                false
+                Duration.ofSeconds(30)
         ));
+    }
+
+    /**
+     * Provider 路由指纹必须感知端点和超时漂移，但不得包含凭证。
+     */
+    @Test
+    void 路由指纹感知调用语义且不泄露凭证() {
+        OpenAiProviderConfig first = new OpenAiProviderConfig(
+                "openai",
+                ModelProtocol.OPENAI_RESPONSES,
+                "https://first.example/v1",
+                "first-secret",
+                Duration.ofSeconds(30)
+        );
+        OpenAiProviderConfig changedEndpoint = new OpenAiProviderConfig(
+                "openai",
+                ModelProtocol.OPENAI_RESPONSES,
+                "https://second.example/v1",
+                "second-secret",
+                Duration.ofSeconds(30)
+        );
+        OpenAiProviderConfig changedCredentialOnly = new OpenAiProviderConfig(
+                "openai",
+                ModelProtocol.OPENAI_RESPONSES,
+                "https://first.example/v1/",
+                "rotated-secret",
+                Duration.ofSeconds(30)
+        );
+
+        assertNotEquals(first.routeFingerprint(), changedEndpoint.routeFingerprint());
+        assertTrue(first.routeFingerprint().equals(changedCredentialOnly.routeFingerprint()));
+        assertFalse(first.routeFingerprint().contains("first-secret"));
     }
 }

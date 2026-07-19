@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Infinity Agent V3 离线源码规范门禁。"""
+"""Infinity Agent S4.1 源码与工程文档规范门禁。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,53 @@ def relative(path: Path) -> str:
 def read(path: Path) -> str:
     """以 UTF-8 读取文本文件。"""
     return path.read_text(encoding="utf-8")
+
+
+def java_comments(source: str) -> list[str]:
+    """提取 Java 注释并忽略字符串、字符和文本块中的注释标记。"""
+    comments: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        if source.startswith('"""', index):
+            # Java 文本块可能包含 URL、示例 JSON 或 Shell 片段，均不属于源码注释。
+            index += 3
+            while index < length and not source.startswith('"""', index):
+                if source[index] == "\\" and index + 1 < length:
+                    index += 2
+                else:
+                    index += 1
+            index = min(index + 3, length)
+            continue
+        if source[index] in {'"', "'"}:
+            delimiter = source[index]
+            index += 1
+            while index < length:
+                if source[index] == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                if source[index] == delimiter:
+                    index += 1
+                    break
+                index += 1
+            continue
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            if end < 0:
+                end = length
+            comments.append(source[index:end])
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                comments.append(source[index:])
+                break
+            comments.append(source[index:end + 2])
+            index = end + 2
+            continue
+        index += 1
+    return comments
 
 
 def parent_modules() -> list[str]:
@@ -198,7 +245,7 @@ def check_java() -> None:
         if any(template in source for template in banned_comment_templates):
             error(f"{relative(path)}：存在不能解释具体职责的模板化注释")
 
-        comments = re.findall(r"/\*\*?[\s\S]*?\*/|//[^\n]*", source)
+        comments = java_comments(source)
         for comment in comments:
             # 含有英文技术词的注释仍必须包含中文解释。
             body = re.sub(r"[/\*\s@{}<>#`\-_=:.(),;\[\]]", "", comment)
@@ -214,7 +261,7 @@ def check_test_comments() -> None:
     """检查测试源码中已经存在的注释也必须使用中文说明。"""
     for path in ROOT.glob("*/src/test/java/**/*.java"):
         source = read(path)
-        comments = re.findall(r"/\*\*?[\s\S]*?\*/|//[^\n]*", source)
+        comments = java_comments(source)
         for comment in comments:
             body = re.sub(r"[/\*\s@{}<>#`\-_=:.(),;\[\]]", "", comment)
             if re.search(r"[A-Za-z]", body) and not CJK.search(body):
@@ -237,27 +284,35 @@ def check_runtime_packages() -> None:
 
 
 def check_boot4_jackson3() -> None:
-    """检查 Spring Boot 4 配置使用 Jackson 3 JsonMapper。"""
-    configuration = ROOT / (
-        "control-plane/src/main/java/dev/infinityagent/controlplane/config/"
-        "AgentRuntimeConfiguration.java"
-    )
-    echo_tool = ROOT / (
-        "control-plane/src/main/java/dev/infinityagent/controlplane/tool/EchoTool.java"
-    )
-    config_source = read(configuration)
-    tool_source = read(echo_tool)
-    if "tools.jackson.databind.json.JsonMapper" not in config_source:
-        error("AgentRuntimeConfiguration：必须注入 Jackson 3 JsonMapper")
-    if "AgentTool echoTool(JsonMapper jsonMapper)" not in config_source:
-        error("AgentRuntimeConfiguration：echoTool Bean 必须使用 JsonMapper")
-    for required in (
-        "tools.jackson.databind.json.JsonMapper",
-        "tools.jackson.databind.JsonNode",
-        "tools.jackson.core.JacksonException",
-    ):
-        if required not in tool_source:
-            error(f"EchoTool：缺少 Jackson 3 类型 {required}")
+    """检查真实生产适配器使用 Spring Boot 4 对应的 Jackson 3 类型。"""
+    # 不再把测试 EchoTool 当成生产架构门禁；这里选择真实协议和仓库工具映射类。
+    required_types = {
+        (
+            "control-plane/src/main/java/dev/infinityagent/controlplane/config/"
+            "ModelGatewayConfiguration.java"
+        ): ("tools.jackson.databind.json.JsonMapper",),
+        (
+            "model-openai/src/main/java/dev/infinityagent/model/openai/mapping/"
+            "OpenAiJsonCodec.java"
+        ): (
+            "tools.jackson.databind.json.JsonMapper",
+            "tools.jackson.databind.JsonNode",
+            "tools.jackson.core.JacksonException",
+        ),
+        (
+            "tools-repository/src/main/java/dev/infinityagent/tools/repository/support/"
+            "ToolArguments.java"
+        ): (
+            "tools.jackson.databind.json.JsonMapper",
+            "tools.jackson.databind.JsonNode",
+            "tools.jackson.core.JacksonException",
+        ),
+    }
+    for relative_path, required_imports in required_types.items():
+        source = read(ROOT / relative_path)
+        for required_import in required_imports:
+            if required_import not in source:
+                error(f"{relative_path}：缺少 Jackson 3 类型 {required_import}")
 
 
 def check_logging_contract() -> None:
@@ -314,8 +369,33 @@ def check_project_identity() -> None:
             error(f"{relative(path)}：存在已废弃的项目名称")
 
 
+def check_no_temporary_build_or_delivery_paths() -> None:
+    """阻止历史编译桩和补丁分片重新进入现行工程。"""
+    removed_scripts = (
+        "scripts/compile-main-offline.sh",
+        "scripts/compile-model-openai-offline.sh",
+        "scripts/compile-tests-offline.sh",
+    )
+    for relative_path in removed_scripts:
+        if (ROOT / relative_path).exists():
+            error(f"{relative_path}：禁止恢复伪造第三方 API 的编译桩")
+
+    delivery_dir = ROOT / "delivery/phase4"
+    if delivery_dir.exists():
+        temporary_files = sorted(
+            path.name
+            for path in delivery_dir.iterdir()
+            if path.name == "reconstruct.sh" or path.name.startswith("part-")
+        )
+        if temporary_files:
+            error(
+                "delivery/phase4：禁止使用需要手工还原的补丁分片交付："
+                + ", ".join(temporary_files)
+            )
+
+
 def main() -> int:
-    """执行全部离线源码策略检查。"""
+    """执行全部源码与工程结构策略检查。"""
     check_xml()
     check_pom_metadata()
     check_project_identity()
@@ -326,13 +406,14 @@ def main() -> int:
     check_boot4_jackson3()
     check_logging_contract()
     check_runtime_storage_contract()
+    check_no_temporary_build_or_delivery_paths()
 
     if ERRORS:
         for issue in ERRORS:
             print(f"ERROR {issue}", file=sys.stderr)
-        print(f"V3 SOURCE POLICY FAILED：{len(ERRORS)} 个问题", file=sys.stderr)
+        print(f"S4.1 SOURCE POLICY FAILED：{len(ERRORS)} 个问题", file=sys.stderr)
         return 1
-    print("V3 SOURCE POLICY PASSED")
+    print("S4.1 SOURCE POLICY PASSED")
     return 0
 
 

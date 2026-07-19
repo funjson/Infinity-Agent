@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export LC_ALL=C.utf8
+# 历史兼容入口：阶段三之后的现行源码只接受真实 Maven 生命周期验收。
+# 该脚本不再模拟 OpenAI SDK、Spring 或测试框架，也不再维护另一套编译语义。
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "${ROOT}"
 
-"${ROOT}/scripts/check-source-policy.py"
-"${ROOT}/scripts/check-java-comments.sh"
-"${ROOT}/scripts/runtime-acceptance.sh"
-"${ROOT}/scripts/compile-model-openai-offline.sh"
-"${ROOT}/scripts/compile-main-offline.sh"
-"${ROOT}/scripts/compile-tests-offline.sh"
-
-if [[ -d "${ROOT}/.git" ]]; then
-  git -C "${ROOT}" diff --check
-fi
-
-echo "S3 OFFLINE GATE PASSED"
+echo "提示：verify-s3.sh 是历史兼容入口，正在执行当前真实工程门禁 verify-s4.sh。"
+exec "${ROOT}/scripts/verify-s4.sh"

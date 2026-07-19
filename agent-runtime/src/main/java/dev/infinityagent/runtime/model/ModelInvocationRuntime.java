@@ -62,13 +62,14 @@ public final class ModelInvocationRuntime {
         int attempt = 1;
         while (true) {
             cancellationSignal.throwIfCancellationRequested();
-            ModelRequest request = baseRequest.withAttempt(attempt);
-            stateStore.appendItem(
+            ModelRequest request = baseRequest.withModelAttempt(attempt);
+            boolean requestRecorded = stateStore.appendItem(
                     UUID.randomUUID(),
                     request.threadId(),
                     request.turnId(),
                     request.taskId(),
                     request.stepId(),
+                    request.taskAttempt(),
                     AgentItemType.MODEL_REQUEST,
                     EventPayloads.modelRequest(
                             request.stepNumber(),
@@ -78,7 +79,14 @@ public final class ModelInvocationRuntime {
                             request.snapshotFingerprint()
                     ),
                     clock.instant()
-            );
+            ).isPresent();
+            if (!requestRecorded) {
+                // Task attempt 是执行者所有权的 fencing token。若恢复器已接管该 Step，
+                // 旧执行者必须在发起新的供应商请求前停止，避免产生额外费用和晚到输出。
+                throw new IllegalStateException(
+                        "模型调用失去 task attempt 写入权：" + request.taskId()
+                );
+            }
             try {
                 return modelGateway.generate(request, cancellationSignal);
             } catch (ModelException failure) {
@@ -88,16 +96,24 @@ public final class ModelInvocationRuntime {
                 Duration delay = failure.retryAfter().isPresent()
                         ? failure.retryAfter().orElseThrow()
                         : backoff(attempt);
-                stateStore.appendItem(
+                boolean retryRecorded = stateStore.appendItem(
                         UUID.randomUUID(),
                         request.threadId(),
                         request.turnId(),
                         request.taskId(),
                         request.stepId(),
+                        request.taskAttempt(),
                         AgentItemType.MODEL_RETRY,
                         EventPayloads.modelRetry(failure.kind().name(), attempt, delay.toMillis()),
                         clock.instant()
-                );
+                ).isPresent();
+                if (!retryRecorded) {
+                    // 恢复可能发生在一次失败请求与退避之间。此时不能再休眠并重试旧 Step。
+                    throw new IllegalStateException(
+                            "模型重试失去 task attempt 写入权：" + request.taskId(),
+                            failure
+                    );
+                }
                 LOGGER.warn(
                         "infinity.agent.model.retry",
                         request.threadId(),

@@ -53,3 +53,11 @@ dev.infinityagent.tool
 - 非幂等工具必须准确声明 `NON_IDEMPOTENT`。
 - 修改 Workspace 的工具必须声明副作用，Runtime 才能执行漂移检测。
 - 工具实现不得自行绕过 Runtime 写入数据库终态。
+
+## 6. 构建与测试
+
+本模块当前只定义工具契约，没有可执行行为测试，因此 POM 显式关闭 `failIfNoTests`。工具元数据一致性由具体工具模块测试；一旦 SPI 增加默认行为或校验逻辑，应在本模块增加 JUnit 并删除豁免。
+
+```bash
+./mvnw -B -ntp -pl tool-spi -am verify
+```

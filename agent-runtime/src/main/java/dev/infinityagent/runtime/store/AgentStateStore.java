@@ -11,12 +11,10 @@ import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.task.QueuedInput;
 import dev.infinityagent.domain.task.TaskStatus;
-import dev.infinityagent.domain.thread.ThreadStatus;
 import dev.infinityagent.domain.tool.ToolExecutionRecord;
 import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
-import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
 
 import java.time.Instant;
@@ -64,29 +62,18 @@ public interface AgentStateStore {
     Optional<AgentThread> findThread(UUID threadId);
 
     /**
-     * 更新 Thread 的持久化状态。
-     */
-    void updateThreadStatus(UUID threadId, ThreadStatus status, Instant now);
-
-    /**
-     * 创建并持久化新的 Agent Turn。
-     */
-    AgentTurn createTurn(UUID turnId, UUID threadId, String userInput, Instant now);
-
-    /**
      * 按标识查询 Agent Turn。
      */
     Optional<AgentTurn> findTurn(UUID turnId);
 
     /**
-     * 更新 Turn 的持久化状态。
+     * 在 Thread 行锁保护下原子创建唯一活动 Turn、Task 和初始历史。
+     *
+     * @param creation 活动任务创建命令
+     * @return 已进入排队状态的持久化任务
+     * @throws ActiveTaskConflictException Thread 活动任务槽位已由并发提交占用时抛出
      */
-    void updateTurnStatus(UUID turnId, TurnStatus status, Instant now);
-
-    /**
-     * 插入新的持久化 Agent Task。
-     */
-    AgentTask insertTask(AgentTask task);
+    AgentTask createActiveTask(ActiveTaskCreation creation);
 
     /**
      * 按标识查询 Agent Task。
@@ -99,60 +86,130 @@ public interface AgentStateStore {
     Optional<AgentTask> findActiveTaskForThread(UUID threadId);
 
     /**
-     * 保存 Agent Task 的完整状态。
-     */
-    void saveTask(AgentTask task);
-
-        /**
-     * 使用比较并交换语义原子更新任务状态，保证只有一个终态结果。
+     * 使用 task attempt 作为 fencing token 原子迁移任务状态。
+     *
+     * @param taskId 任务标识
+     * @param expectedTaskAttempt 调用者持有的任务尝试次数
+     * @param expected 可接受的当前状态
+     * @param status 目标状态
+     * @param now 更新时间
+     * @return attempt 与状态均匹配且写入成功时返回 {@code true}
      */
     boolean compareAndSetTaskStatus(
             UUID taskId,
+            int expectedTaskAttempt,
             Set<TaskStatus> expected,
             TaskStatus status,
             Instant now
     );
 
-        /**
-     * 更新任务完成的最新步骤，但不覆盖并发中断或终态。
+    /**
+     * 原子记录任务中断请求，保证状态迁移与取消审计事实不可分离。
+     *
+     * <p>相同 task attempt 的重复调用必须保持幂等，只保留首次请求写入的
+     * {@code TASK_CANCELLATION_REQUESTED} Item。旧 attempt 或终态任务返回竞争失败，
+     * 不允许旧执行者补写中断事实。</p>
+     *
+     * @param request 带 attempt fencing 的中断请求命令
+     * @return 首次请求、重复请求或失去裁决权
      */
-    void updateTaskProgress(UUID taskId, int lastCompletedStep, Instant now);
-
-        /**
-     * 在任务和 Thread 均可用时原子获取执行租约。
-     */
-    boolean tryAcquireTaskLease(UUID taskId, String owner, Instant now, Instant expiresAt);
+    TaskInterruptionOutcome requestTaskInterruption(TaskInterruptionRequest request);
 
     /**
-     * 续期当前 Runtime 持有的执行租约。
+     * 原子获取 SessionTask 启动权，并同步推进 Turn、Thread 与启动事件。
      */
-    boolean renewTaskLease(UUID taskId, String owner, Instant now, Instant expiresAt);
+    boolean startTaskAttempt(
+            UUID taskId,
+            int expectedTaskAttempt,
+            Set<TaskStatus> expectedStatuses,
+            ItemWrite taskStartedItem,
+            ItemWrite turnStartedItem,
+            Instant now
+    );
 
     /**
-     * 释放当前 Runtime 持有的执行租约。
+     * 使用 task attempt 校验原子完成 Step、推进任务进度并追加完成事件。
      */
-    void releaseTaskLease(UUID taskId, String owner, Instant now);
+    boolean completeStep(
+            AgentStep completedStep,
+            int expectedTaskAttempt,
+            ItemWrite completedItem,
+            Instant now
+    );
+
+    /**
+     * 原子完成 {@code FINAL_READY} Step，并在同一 Thread 一致性边界内裁决成功或继续 Steer。
+     *
+     * <p>即使存在晚到输入，Step 和 {@code lastCompletedStep} 也必须提交；区别只在于 Task、
+     * Turn 与 Thread 是否进入终态。这样 Runtime 不会暴露“Step 已完成、聚合尚未收口”的
+     * 跨事务崩溃窗口。</p>
+     *
+     * @param finalization 最终响应原子收口命令
+     * @return 已完成聚合、需要继续采样或失去 attempt 写入权
+     */
+    TaskFinalizationOutcome finalizeFinalResponse(FinalResponseFinalization finalization);
+
+    /** 使用 task attempt fencing 尝试获得执行租约。 */
+    boolean tryAcquireTaskLease(
+            UUID taskId,
+            int expectedTaskAttempt,
+            String owner,
+            Instant now,
+            Instant expiresAt
+    );
+
+    /** 仅为指定 task attempt 续期租约。 */
+    boolean renewTaskLease(
+            UUID taskId,
+            int expectedTaskAttempt,
+            String owner,
+            Instant now,
+            Instant expiresAt
+    );
+
+    /** 仅释放指定 task attempt 的执行租约。 */
+    void releaseTaskLease(UUID taskId, int expectedTaskAttempt, String owner, Instant now);
 
     /**
      * 查询租约过期或缺失、需要恢复扫描的任务。
      */
     List<AgentTask> findRecoverableTasks(Instant now);
 
-        /**
-     * 原子认领一个失效任务并增加恢复尝试次数。
+    /**
+     * 原子认领失效任务、增加 attempt，并接管整个活动任务聚合。
+     *
+     * <p>同一个持久化边界必须完成 Task/Step/Tool 的 attempt 接管、遗留
+     * {@code RUNNING} 工具转 {@code UNKNOWN}、Turn 与 Thread 进入
+     * {@code RECOVERING}，以及 {@code RECOVERY_STARTED} Item 追加。这样进程崩溃后
+     * 不会暴露“Task 已接管但父聚合和审计事件仍停留在旧状态”的中间事实。</p>
+     *
+     * @param taskId 待恢复任务标识
+     * @param expectedAttempt 恢复扫描读取到的旧 task attempt
+     * @param leaseOwner 新 Lease Owner
+     * @param now 恢复认领时间
+     * @param leaseExpiresAt 新租约失效时间
+     * @param recoveryStartedItem 恢复认领成功时必须同时追加的生命周期事件
+     * @return 成功接管后的任务；候选已经被其他执行器接管时为空
      */
     Optional<AgentTask> beginTaskRecovery(
             UUID taskId,
             int expectedAttempt,
             String leaseOwner,
             Instant now,
-            Instant leaseExpiresAt
+            Instant leaseExpiresAt,
+            ItemWrite recoveryStartedItem
     );
 
     /**
-     * 插入新的模型采样步骤。
+     * 原子持久化模型采样 Step、不可变世界状态和上下文变化历史。
      */
-    AgentStep insertStep(AgentStep step);
+    boolean prepareModelStep(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            int expectedTaskAttempt,
+            ModelStepPreparation preparation
+    );
 
     /**
      * 按标识查询模型采样步骤。
@@ -165,33 +222,28 @@ public interface AgentStateStore {
     List<AgentStep> listSteps(UUID taskId);
 
     /**
-     * 保存步骤当前状态。
+     * 使用当前 task attempt 作为 fencing token 更新指定 Step。
      */
-    void saveStep(AgentStep step);
+    boolean saveStep(AgentStep step, int expectedTaskAttempt);
 
     /**
-     * 把任务中尚未完成的步骤标记为中断。
+     * 在同一事务中完整提交模型输出批次，并把 Step 移入工具派发状态。
      */
-    void markIncompleteStepsAborted(UUID taskId, Instant now);
+    boolean persistModelOutputBatch(ModelOutputBatch batch);
 
     /**
-     * 将一次模型采样实际使用的世界状态快照绑定到持久化步骤。
+     * 原子提交非正常模型响应的安全完成项，并同步终结 Step、Task、Turn 与 Thread。
      *
-     * @param threadId 会话标识
-     * @param turnId 轮次标识
-     * @param taskId 任务标识
-     * @param stepId 步骤标识
-     * @param snapshot 世界状态快照
-     * @param now 持久化时间
+     * <p>实现必须使用 task attempt 和 Step 状态作为 fencing 条件；返回 FINALIZED 后
+     * 恢复扫描不得再次采样该任务。</p>
+     *
+     * @param finalization 模型响应失败聚合命令
+     * @return 原子终结裁决
      */
-    void saveWorldStateSnapshot(
-            UUID threadId,
-            UUID turnId,
-            UUID taskId,
-            UUID stepId,
-            WorldStateSnapshot snapshot,
-            Instant now
+    TaskFinalizationOutcome finalizeModelResponseFailure(
+            ModelResponseFailureFinalization finalization
     );
+
 
     /**
      * 查询指定步骤实际使用的世界状态快照。
@@ -210,14 +262,15 @@ public interface AgentStateStore {
     Optional<WorldStateSnapshot> findLatestCompletedWorldStateSnapshot(UUID taskId);
 
     /**
-     * 按追加顺序写入 Provider 无关的模型会话条目。
+     * 在 task attempt 仍匹配时追加模型可见历史；失去 fencing 权限时拒绝写入。
      */
-    TranscriptEntry appendTranscript(
+    Optional<TranscriptEntry> appendTranscript(
             UUID publicId,
             UUID threadId,
             UUID turnId,
             UUID taskId,
             UUID stepId,
+            int expectedTaskAttempt,
             TranscriptEntryType type,
             String callId,
             String toolName,
@@ -251,11 +304,6 @@ public interface AgentStateStore {
      */
     List<ToolExecutionRecord> listToolExecutions(UUID taskId);
 
-    /**
-     * 保存工具执行记录。
-     */
-    void saveToolExecution(ToolExecutionRecord execution);
-
         /**
      * 仅在持久化状态符合预期时原子写入工具终态。
      */
@@ -267,26 +315,9 @@ public interface AgentStateStore {
     );
 
         /**
-     * 把所有已派发但未完成的工具调用标记为 UNKNOWN。
-     */
-    List<ToolExecutionRecord> markRunningToolExecutionsUnknown(UUID taskId, Instant now);
-
-        /**
      * 任务中断时按派发边界关闭全部未完成工具调用。
      */
     ToolAbortSummary closeOpenToolExecutionsForAbort(UUID taskId, Instant now);
-
-    /**
-     * 把用户输入持久化到 Thread 输入队列。
-     */
-    QueuedInput enqueueInput(
-            UUID publicId,
-            UUID threadId,
-            UUID targetTurnId,
-            String content,
-            boolean triggerTurn,
-            Instant now
-    );
 
         /**
      * 仅当目标任务仍然活动时，原子写入 Steer 输入。
@@ -301,10 +332,16 @@ public interface AgentStateStore {
             Instant now
     );
 
-        /**
-     * 按入队顺序提取并消费目标 Turn 的输入。
+    /**
+     * 在一个事务中认领待处理输入、追加 USER Transcript 与 STEER Item，并确认 APPLIED。
      */
-    List<QueuedInput> drainInputs(UUID threadId, UUID turnId);
+    List<QueuedInput> applyPendingInputs(
+            UUID threadId,
+            UUID turnId,
+            UUID taskId,
+            int expectedTaskAttempt,
+            Instant now
+    );
 
     /**
      * 判断目标 Turn 是否仍有待消费输入。
@@ -312,33 +349,28 @@ public interface AgentStateStore {
     boolean hasPendingInput(UUID threadId, UUID turnId);
 
     /**
-     * 按追加顺序写入生命周期和审计 Item。
+     * 在 task attempt 仍匹配时追加生命周期事件；失去 fencing 权限时拒绝写入。
      */
-    AgentItem appendItem(
+    Optional<AgentItem> appendItem(
             UUID publicId,
             UUID threadId,
             UUID turnId,
             UUID taskId,
             UUID stepId,
+            int expectedTaskAttempt,
             AgentItemType type,
             String payload,
             Instant now
     );
 
     /**
+     * 在 Thread Active Turn 边界内原子收口 Task、Turn、Thread 与终态历史。
+     */
+    TaskFinalizationOutcome finalizeTask(TaskFinalization finalization);
+
+    /**
      * 按序号返回 Thread 的全部生命周期 Item。
      */
     List<AgentItem> listItems(UUID threadId);
 
-    /**
-     * 使用存储实现支持的原子状态迁移把任务更新到指定状态。
-     */
-    default void markTaskStatus(UUID taskId, TaskStatus status, Instant now) {
-        AgentTask task = findTask(taskId)
-                .orElseThrow(() -> new IllegalArgumentException("Unknown task: " + taskId));
-    /**
-     * 保存 Agent Task 的完整状态。
-     */
-        saveTask(task.withStatus(status, now));
-    }
 }
