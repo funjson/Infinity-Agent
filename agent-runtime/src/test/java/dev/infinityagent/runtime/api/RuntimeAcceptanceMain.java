@@ -118,6 +118,7 @@ public final class RuntimeAcceptanceMain {
     public static void main(String[] args) throws Exception {
         passed = 0;
         run("模型—工具—模型基础闭环", RuntimeAcceptanceMain::basicToolLoop);
+        run("模型混合输出保持全局顺序", RuntimeAcceptanceMain::mixedModelOutputKeepsGlobalOrder);
         run("可重试模型异常", RuntimeAcceptanceMain::modelRetry);
         run("模型可见工具错误", RuntimeAcceptanceMain::modelVisibleToolFailure);
         run("非法工具参数保持模型可见", RuntimeAcceptanceMain::malformedToolArguments);
@@ -185,6 +186,58 @@ public final class RuntimeAcceptanceMain {
                     AgentItemType.STEP_COMPLETED,
                     AgentItemType.TURN_COMPLETED
             )), "lifecycle events are incomplete: " + eventTypes);
+        }
+    }
+
+    /** 验证文本、工具和 Provider State 不会因分类处理而改变供应商原始顺序。 */
+    private static void mixedModelOutputKeepsGlobalOrder() {
+        ScriptedModelGateway model = new ScriptedModelGateway()
+                .enqueueStep(new ModelStep(
+                        List.of(
+                                new ModelTextOutput("前置文本"),
+                                new ModelToolCallOutput(
+                                        "ordered-call", "echo", "{\"text\":\"ok\"}"
+                                ),
+                                new ModelProviderStateOutput(
+                                        MODEL.providerId(),
+                                        ModelProtocol.FAKE,
+                                        "ordered-state",
+                                        "{}",
+                                        true
+                                ),
+                                new ModelTextOutput("后置文本")
+                        ),
+                        ModelStopReason.TOOL_CALLS,
+                        ModelUsage.unknown()
+                ))
+                .enqueueStep(finalStep("最终文本"));
+        try (Fixture fixture = new Fixture(model, List.of(new EchoTool()))) {
+            UUID threadId = fixture.createThread();
+            RunTurnResult result = fixture.runtime.runTurn(
+                    new RunTurnCommand(threadId, "验证模型输出顺序")
+            );
+
+            List<TranscriptEntryType> relevantTypes = fixture.store
+                    .listTaskTranscript(result.taskId())
+                    .stream()
+                    .map(TranscriptEntry::type)
+                    .filter(type -> type == TranscriptEntryType.ASSISTANT_TEXT
+                            || type == TranscriptEntryType.ASSISTANT_TOOL_CALL
+                            || type == TranscriptEntryType.PROVIDER_STATE
+                            || type == TranscriptEntryType.TOOL_RESULT)
+                    .toList();
+            checkEquals(
+                    List.of(
+                            TranscriptEntryType.ASSISTANT_TEXT,
+                            TranscriptEntryType.ASSISTANT_TOOL_CALL,
+                            TranscriptEntryType.PROVIDER_STATE,
+                            TranscriptEntryType.ASSISTANT_TEXT,
+                            TranscriptEntryType.TOOL_RESULT,
+                            TranscriptEntryType.ASSISTANT_TEXT
+                    ),
+                    relevantTypes,
+                    "模型混合输出顺序"
+            );
         }
     }
 

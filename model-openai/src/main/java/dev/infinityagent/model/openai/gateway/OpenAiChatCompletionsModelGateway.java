@@ -11,6 +11,7 @@ import com.openai.models.chat.completions.ChatCompletionFunctionTool;
 import com.openai.models.chat.completions.ChatCompletionMessage;
 import com.openai.models.chat.completions.ChatCompletionMessageFunctionToolCall;
 import com.openai.models.chat.completions.ChatCompletionMessageToolCall;
+import com.openai.models.chat.completions.ChatCompletionStreamOptions;
 import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 import dev.infinityagent.domain.cancellation.CancellationRequestedException;
 import dev.infinityagent.domain.cancellation.CancellationSignal;
@@ -31,6 +32,7 @@ import dev.infinityagent.model.openai.config.ChatWireProfile;
 import dev.infinityagent.model.openai.config.OpenAiProviderConfig;
 import dev.infinityagent.model.openai.error.OpenAiErrorMapper;
 import dev.infinityagent.model.openai.mapping.OpenAiJsonCodec;
+import dev.infinityagent.model.openai.stream.ChatCompletionStreamAssembler;
 import dev.infinityagent.model.output.ModelOutput;
 import dev.infinityagent.model.output.ModelProviderStateOutput;
 import dev.infinityagent.model.output.ModelStep;
@@ -41,6 +43,7 @@ import dev.infinityagent.model.output.ModelUsage;
 import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.request.ModelToolDefinition;
+import dev.infinityagent.model.stream.ModelResponseStream;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -98,7 +101,9 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
         cancellationSignal.throwIfCancellationRequested();
         try {
             OpenAIClient client = clientFactory.getOrCreate(config);
-            ChatCompletion completion = client.chat().completions().create(buildParams(request));
+            ChatCompletion completion = client.chat().completions().create(
+                    buildParams(request, false)
+            );
             cancellationSignal.throwIfCancellationRequested();
             return toModelStep(request, completion);
         } catch (CancellationRequestedException cancellation) {
@@ -113,11 +118,73 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
     }
 
     /**
+     * 打开 Chat Completions 类型化事件流。
+     *
+     * <p>Chat 没有 Codex Responses 的 item.done 边界；适配器完整消费流并确认
+     * finish reason 后，才从最终 assistant 对象合成权威完成项。</p>
+     *
+     * @param request Provider 无关模型请求
+     * @param cancellationSignal 协作式取消信号
+     * @return Runtime 主动拉取的类型化事件流
+     */
+    @Override
+    public ModelResponseStream openStream(
+            ModelRequest request,
+            CancellationSignal cancellationSignal
+    ) {
+        Objects.requireNonNull(request, "request 不能为空");
+        Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
+        requireCompatibleRequest(request);
+        cancellationSignal.throwIfCancellationRequested();
+        if (!config.streaming()) {
+            // 兼容端点可显式退回同步请求，但 Runtime 仍消费相同的类型化事件契约。
+            return ModelGateway.super.openStream(request, cancellationSignal);
+        }
+        try {
+            OpenAIClient client = clientFactory.getOrCreate(config);
+            // 使用异步 SDK 使连接建立阶段也具备可关闭句柄；异步不会越过 Adapter
+            // 边界，Runtime 仍通过 ModelResponseStream 主动拉取。
+            var source = client.async().chat().completions()
+                    .createStreaming(buildParams(request, true));
+            try {
+                cancellationSignal.throwIfCancellationRequested();
+                return new ChatCompletionStreamAssembler(
+                        source,
+                        request,
+                        (completion, reasoning) -> toModelStep(request, completion, reasoning)
+                );
+            } catch (RuntimeException initializationFailure) {
+                // 建流后尚未交给 Runtime 就取消或初始化失败时，不能泄露底层 HTTP 连接。
+                try {
+                    source.close();
+                } catch (RuntimeException ignoredCloseFailure) {
+                    // 初始化主异常保留原始裁决；关闭失败不能把取消改写成 SDK 传输错误。
+                }
+                throw initializationFailure;
+            }
+        } catch (CancellationRequestedException cancellation) {
+            throw cancellation;
+        } catch (ModelException normalized) {
+            throw normalized;
+        } catch (RuntimeException failure) {
+            throw OpenAiErrorMapper.map(failure);
+        }
+    }
+
+    /**
      * 按线协议配置构建请求；兼容默认不会发送可选扩展参数。
      */
-    private ChatCompletionCreateParams buildParams(ModelRequest request) {
+    private ChatCompletionCreateParams buildParams(ModelRequest request, boolean streaming) {
         ChatCompletionCreateParams.Builder builder = ChatCompletionCreateParams.builder()
                 .model(ChatModel.of(request.modelRef().modelId()));
+        if (streaming && wireProfile.streamUsageParameter()) {
+            // OpenAI 标准 Chat SSE 只有显式请求 include_usage，才会在 [DONE] 前发送
+            // Usage-only Chunk。兼容服务是否接受此扩展由 Wire Profile 显式声明，
+            // 不能因为端点声称 OpenAI compatible 就无条件发送。
+            builder.streamOptions(ChatCompletionStreamOptions.builder()
+                    .includeUsage(true)
+                    .build());
+        }
         if (wireProfile.tokenLimitField() == ChatTokenLimitField.MAX_TOKENS) {
             builder.maxTokens((long) request.maxOutputTokens());
         } else {
@@ -272,6 +339,17 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
      * 先判断终止原因，再决定哪些输出允许进入工具调度。
      */
     private ModelStep toModelStep(ModelRequest request, ChatCompletion completion) {
+        return toModelStep(request, completion, null);
+    }
+
+    /**
+     * 转换完整 Chat 响应，并优先使用流式阶段独立拼接的 reasoning_content。
+     */
+    private ModelStep toModelStep(
+            ModelRequest request,
+            ChatCompletion completion,
+            String streamedReasoningContent
+    ) {
         if (completion.choices().isEmpty()) {
             throw new ModelException(ModelErrorKind.FATAL, "Chat Completions 未返回 choice");
         }
@@ -287,7 +365,7 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
             List<ModelOutput> completedOutputs = new ArrayList<>();
             // Chat 兼容供应商没有标准化的 Item 完成状态。reasoning_content 与文本均按
             // 已返回片段保留；Tool Call 参数可能被长度限制截断，因此一律不加入输出。
-            appendReasoningOutput(request, message, completedOutputs);
+            appendReasoningOutput(request, message, streamedReasoningContent, completedOutputs);
             message.content()
                     .filter(value -> !value.isBlank())
                     .map(ModelTextOutput::new)
@@ -305,7 +383,7 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
         }
 
         List<ModelOutput> outputs = new ArrayList<>();
-        appendReasoningOutput(request, message, outputs);
+        appendReasoningOutput(request, message, streamedReasoningContent, outputs);
         message.content().filter(value -> !value.isBlank()).ifPresent(value -> outputs.add(new ModelTextOutput(value)));
         int functionCalls = 0;
         for (ChatCompletionMessageToolCall toolCall : message.toolCalls().orElse(List.of())) {
@@ -339,9 +417,12 @@ public final class OpenAiChatCompletionsModelGateway implements ModelGateway {
     private void appendReasoningOutput(
             ModelRequest request,
             ChatCompletionMessage message,
+            String streamedReasoningContent,
             List<ModelOutput> outputs
     ) {
-        JsonValue reasoning = message._additionalProperties().get(REASONING_CONTENT);
+        JsonValue reasoning = streamedReasoningContent == null || streamedReasoningContent.isEmpty()
+                ? message._additionalProperties().get(REASONING_CONTENT)
+                : JsonValue.from(streamedReasoningContent);
         if (reasoning == null) {
             return;
         }

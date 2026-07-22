@@ -52,6 +52,7 @@ infinity:
           base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
           api-key: ${OPENAI_API_KEY:}
           timeout: ${OPENAI_TIMEOUT:2m}
+          streaming: ${OPENAI_STREAMING:true}
           models:
             - model-id: ${OPENAI_MODEL:}
               base-instructions: ${OPENAI_BASE_INSTRUCTIONS:}
@@ -65,12 +66,14 @@ infinity:
           base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
           api-key: ${DEEPSEEK_API_KEY:}
           timeout: ${DEEPSEEK_TIMEOUT:2m}
+          streaming: ${DEEPSEEK_STREAMING:true}
           chat-wire:
             instruction-role: SYSTEM
             token-limit-field: MAX_TOKENS
             parallel-tool-calls-parameter: false
             strict-tool-schema-parameter: false
             reasoning-content-replay: true
+            stream-usage-parameter: ${DEEPSEEK_STREAM_USAGE_PARAMETER:false}
           models:
             - model-id: ${DEEPSEEK_MODEL:}
               base-instructions: ${DEEPSEEK_BASE_INSTRUCTIONS:}
@@ -84,9 +87,11 @@ infinity:
           base-url: ${GLM_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
           api-key: ${GLM_API_KEY:}
           timeout: ${GLM_TIMEOUT:2m}
+          streaming: ${GLM_STREAMING:true}
           chat-wire:
             instruction-role: SYSTEM
             token-limit-field: MAX_TOKENS
+            stream-usage-parameter: ${GLM_STREAM_USAGE_PARAMETER:false}
           models:
             - model-id: ${GLM_MODEL:}
               base-instructions: ${GLM_BASE_INSTRUCTIONS:}
@@ -97,9 +102,11 @@ infinity:
           base-url: ${KIMI_BASE_URL:https://api.moonshot.cn/v1}
           api-key: ${KIMI_API_KEY:}
           timeout: ${KIMI_TIMEOUT:2m}
+          streaming: ${KIMI_STREAMING:true}
           chat-wire:
             instruction-role: SYSTEM
             token-limit-field: MAX_TOKENS
+            stream-usage-parameter: ${KIMI_STREAM_USAGE_PARAMETER:false}
           models:
             - model-id: ${KIMI_MODEL:}
               base-instructions: ${KIMI_BASE_INSTRUCTIONS:}
@@ -110,6 +117,7 @@ infinity:
           base-url: ${VLLM_BASE_URL:http://localhost:8000/v1}
           api-key: ${VLLM_API_KEY:local-token}
           timeout: ${VLLM_TIMEOUT:5m}
+          streaming: ${VLLM_STREAMING:true}
           models:
             - model-id: ${VLLM_MODEL:}
               base-instructions: ${VLLM_BASE_INSTRUCTIONS:}

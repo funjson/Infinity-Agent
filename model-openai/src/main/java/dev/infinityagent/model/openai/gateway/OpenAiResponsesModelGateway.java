@@ -28,6 +28,7 @@ import dev.infinityagent.model.openai.client.OpenAiClientFactory;
 import dev.infinityagent.model.openai.config.OpenAiProviderConfig;
 import dev.infinityagent.model.openai.error.OpenAiErrorMapper;
 import dev.infinityagent.model.openai.mapping.OpenAiJsonCodec;
+import dev.infinityagent.model.openai.stream.ResponsesStreamAssembler;
 import dev.infinityagent.model.output.ModelOutput;
 import dev.infinityagent.model.output.ModelProviderStateOutput;
 import dev.infinityagent.model.output.ModelStep;
@@ -38,6 +39,7 @@ import dev.infinityagent.model.output.ModelUsage;
 import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.request.ModelToolDefinition;
+import dev.infinityagent.model.stream.ModelResponseStream;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -99,6 +101,57 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
             throw cancellation;
         } catch (ModelException normalized) {
             // 协议适配器已经分类的错误必须保留，避免再次映射丢失失败语义。
+            throw normalized;
+        } catch (RuntimeException failure) {
+            throw OpenAiErrorMapper.map(failure);
+        }
+    }
+
+    /**
+     * 打开保留 Responses {@code output_item.done} 与 {@code response.completed} 边界的事件流。
+     *
+     * @param request Provider 无关模型请求
+     * @param cancellationSignal 协作式取消信号
+     * @return Runtime 主动拉取的类型化事件流
+     */
+    @Override
+    public ModelResponseStream openStream(
+            ModelRequest request,
+            CancellationSignal cancellationSignal
+    ) {
+        Objects.requireNonNull(request, "request 不能为空");
+        Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
+        requireCompatibleRequest(request);
+        cancellationSignal.throwIfCancellationRequested();
+        if (!config.streaming()) {
+            // 显式同步连接继续通过默认适配器生成相同的权威事件序列。
+            return ModelGateway.super.openStream(request, cancellationSignal);
+        }
+        try {
+            OpenAIClient client = clientFactory.getOrCreate(config);
+            // 异步 SDK 在等待响应头期间已经暴露可关闭句柄，取消不必等到同步
+            // createStreaming 返回。协议适配器再把回调局部转换为 Runtime pull 语义。
+            var source = client.async().responses().createStreaming(buildParams(request));
+            try {
+                cancellationSignal.throwIfCancellationRequested();
+                return new ResponsesStreamAssembler(
+                        source,
+                        request,
+                        item -> toModelOutputs(request, item),
+                        response -> toModelStep(request, response)
+                );
+            } catch (RuntimeException initializationFailure) {
+                // 流已经建立但尚未交给 Runtime 时发生取消或初始化失败，必须立即释放连接。
+                try {
+                    source.close();
+                } catch (RuntimeException ignoredCloseFailure) {
+                    // 保留初始化或取消主异常，资源关闭失败不能覆盖原始控制流。
+                }
+                throw initializationFailure;
+            }
+        } catch (CancellationRequestedException cancellation) {
+            throw cancellation;
+        } catch (ModelException normalized) {
             throw normalized;
         } catch (RuntimeException failure) {
             throw OpenAiErrorMapper.map(failure);
@@ -263,29 +316,9 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
         List<ModelOutput> outputs = new ArrayList<>();
         int functionCalls = 0;
         for (ResponseOutputItem item : response.output()) {
-            if (item.isReasoning()) {
-                boolean replayable = request.modelInfo().capabilities().reasoningStateReplay();
-                outputs.add(new ModelProviderStateOutput(
-                        config.providerId(),
-                        ModelProtocol.OPENAI_RESPONSES,
-                        REASONING_STATE,
-                        jsonCodec.writeJsonValue(item._json().orElseThrow(
-                                () -> new ModelException(ModelErrorKind.FATAL, "reasoning item 缺少原始 JSON")
-                        )),
-                        replayable
-                ));
-            } else if (item.isMessage()) {
-                item.asMessage().content().stream()
-                        .flatMap(content -> content.outputText().stream())
-                        .map(outputText -> new ModelTextOutput(outputText.text()))
-                        .forEach(outputs::add);
-            } else if (item.isFunctionCall()) {
-                ResponseFunctionToolCall toolCall = item.asFunctionCall();
-                outputs.add(new ModelToolCallOutput(
-                        toolCall.callId(),
-                        toolCall.name(),
-                        toolCall.arguments()
-                ));
+            List<ModelOutput> mapped = toModelOutputs(request, item);
+            outputs.addAll(mapped);
+            if (mapped.stream().anyMatch(ModelToolCallOutput.class::isInstance)) {
                 functionCalls++;
             }
         }
@@ -294,6 +327,49 @@ public final class OpenAiResponsesModelGateway implements ModelGateway {
                 functionCalls > 0 ? ModelStopReason.TOOL_CALLS : ModelStopReason.FINAL,
                 usage(response)
         );
+    }
+
+    /**
+     * 把单个完整 Responses 输出项映射为零到多个 Provider 无关输出。
+     *
+     * <p>Message 的多个 content part 仍属于同一个 item.done，因此一起返回；拒绝项交给
+     * 最终 Response 状态校验；未启用的内置工具类型不能静默忽略。</p>
+     */
+    private List<ModelOutput> toModelOutputs(ModelRequest request, ResponseOutputItem item) {
+        List<ModelOutput> outputs = new ArrayList<>();
+        if (item.isReasoning()) {
+            boolean replayable = request.modelInfo().capabilities().reasoningStateReplay();
+            outputs.add(new ModelProviderStateOutput(
+                    config.providerId(),
+                    ModelProtocol.OPENAI_RESPONSES,
+                    REASONING_STATE,
+                    jsonCodec.writeJsonValue(item._json().orElseThrow(
+                            () -> new ModelException(
+                                    ModelErrorKind.FATAL,
+                                    "reasoning item 缺少原始 JSON"
+                            )
+                    )),
+                    replayable
+            ));
+        } else if (item.isMessage()) {
+            item.asMessage().content().stream()
+                    .flatMap(content -> content.outputText().stream())
+                    .map(outputText -> new ModelTextOutput(outputText.text()))
+                    .forEach(outputs::add);
+        } else if (item.isFunctionCall()) {
+            ResponseFunctionToolCall toolCall = item.asFunctionCall();
+            outputs.add(new ModelToolCallOutput(
+                    toolCall.callId(),
+                    toolCall.name(),
+                    toolCall.arguments()
+            ));
+        } else {
+            throw new ModelException(
+                    ModelErrorKind.UNSUPPORTED_CAPABILITY,
+                    "当前 Runtime 不支持 Responses 输出项类型"
+            );
+        }
+        return List.copyOf(outputs);
     }
 
     /**

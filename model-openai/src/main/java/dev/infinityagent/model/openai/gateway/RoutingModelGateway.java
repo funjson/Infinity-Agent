@@ -9,6 +9,7 @@ import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.request.ModelRequest;
+import dev.infinityagent.model.stream.ModelResponseStream;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -77,6 +78,31 @@ public final class RoutingModelGateway implements ModelGateway, ModelProviderCat
      */
     @Override
     public ModelStep generate(ModelRequest request, CancellationSignal cancellationSignal) {
+        return requireDelegate(request, cancellationSignal).generate(request, cancellationSignal);
+    }
+
+    /**
+     * 路由模型请求的权威类型化事件流。
+     *
+     * @param request Provider 无关模型请求
+     * @param cancellationSignal 协作式取消信号
+     * @return 具体供应商返回的模型事件流
+     */
+    @Override
+    public ModelResponseStream openStream(
+            ModelRequest request,
+            CancellationSignal cancellationSignal
+    ) {
+        return requireDelegate(request, cancellationSignal).openStream(request, cancellationSignal);
+    }
+
+    /**
+     * 校验请求和取消信号，并返回供应商对应的网关。
+     */
+    private ModelGateway requireDelegate(
+            ModelRequest request,
+            CancellationSignal cancellationSignal
+    ) {
         Objects.requireNonNull(request, "request 不能为空");
         Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
         String providerId = request.modelRef().providerId();
@@ -87,7 +113,7 @@ public final class RoutingModelGateway implements ModelGateway, ModelProviderCat
                     "没有启用模型供应商：" + providerId
             );
         }
-        return delegate.generate(request, cancellationSignal);
+        return delegate;
     }
 
     /**

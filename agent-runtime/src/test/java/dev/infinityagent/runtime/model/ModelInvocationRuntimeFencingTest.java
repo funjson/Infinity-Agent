@@ -9,10 +9,14 @@ import dev.infinityagent.domain.task.StepStatus;
 import dev.infinityagent.domain.task.TaskStatus;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
+import dev.infinityagent.model.ModelGateway;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
+import dev.infinityagent.model.output.ModelProviderStateOutput;
 import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.output.ModelStopReason;
+import dev.infinityagent.model.output.ModelTextOutput;
+import dev.infinityagent.model.output.ModelToolCallOutput;
 import dev.infinityagent.model.output.ModelUsage;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.info.ModelCapabilities;
@@ -25,6 +29,13 @@ import dev.infinityagent.runtime.store.ModelStepPreparation;
 import dev.infinityagent.runtime.store.TranscriptWrite;
 import dev.infinityagent.runtime.step.WorldStateSectionSnapshot;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
+import dev.infinityagent.model.stream.ModelOutputItemCompleted;
+import dev.infinityagent.model.stream.ModelResponseCompleted;
+import dev.infinityagent.model.stream.ModelResponseEvent;
+import dev.infinityagent.model.stream.ModelResponseStream;
+import dev.infinityagent.model.stream.ModelResponseTerminated;
+import dev.infinityagent.model.stream.ModelStreamContext;
+import dev.infinityagent.model.stream.ModelTextDelta;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
@@ -34,12 +45,13 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * 验证模型供应商重试不会绕过 Task attempt 的执行者隔离边界。
+ * 验证模型调用的 Task attempt 隔离、类型化流裁决和观察器失败边界。
  */
 class ModelInvocationRuntimeFencingTest {
     private static final Instant NOW = Instant.parse("2026-07-18T00:00:00Z");
@@ -130,6 +142,150 @@ class ModelInvocationRuntimeFencingTest {
                 () -> runtime.invoke(modelRequest(fixture, 1), CancellationSignal.NONE)
         );
         assertEquals(0, providerCalls.get());
+    }
+
+    /** 验证 UI 或 SSE 观察器异常不会改变模型事实，也不会触发重复付费重试。 */
+    @Test
+    void 流观察器失败不改变模型采样结果() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        Fixture fixture = fixture(store);
+        AtomicInteger streams = new AtomicInteger();
+        ModelGateway gateway = streamGateway(request -> {
+            streams.incrementAndGet();
+            ModelStreamContext context = ModelStreamContext.from(request);
+            return List.of(
+                    new ModelTextDelta(context, 0, 0, 0, "完"),
+                    new ModelOutputItemCompleted(
+                            context, 1, 0, "message-1", List.of(new ModelTextOutput("完成"))
+                    ),
+                    new ModelResponseCompleted(
+                            context, 2, ModelStopReason.FINAL, new ModelUsage(8, 2)
+                    )
+            );
+        });
+        ModelInvocationRuntime runtime = runtime(
+                gateway,
+                store,
+                event -> {
+                    throw new IllegalStateException("受控观察器失败");
+                }
+        );
+
+        ModelStep result = runtime.invoke(modelRequest(fixture, 1), CancellationSignal.NONE);
+
+        assertEquals(1, streams.get());
+        assertEquals(ModelStopReason.FINAL, result.stopReason());
+        assertEquals(List.of(new ModelTextOutput("完成")), result.outputs());
+    }
+
+    /** 验证物理 EOF 不能替代协议终态，避免把中断的流误判成完整回答。 */
+    @Test
+    void 缺少Sampling终态的流按可重试传输失败处理() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        Fixture fixture = fixture(store);
+        ModelGateway gateway = streamGateway(request -> List.of(
+                new ModelOutputItemCompleted(
+                        ModelStreamContext.from(request),
+                        0,
+                        0,
+                        "message-1",
+                        List.of(new ModelTextOutput("未确认完成"))
+                )
+        ));
+        ModelInvocationRuntime runtime = runtime(gateway, store, event -> { });
+
+        ModelException failure = assertThrows(
+                ModelException.class,
+                () -> runtime.invoke(modelRequest(fixture, 1), CancellationSignal.NONE)
+        );
+
+        assertEquals(ModelErrorKind.RETRYABLE_TRANSPORT, failure.kind());
+    }
+
+    /** 验证非正常终态保留安全输出，但不会把同一响应的工具调用交给 Harness。 */
+    @Test
+    void 非正常终态丢弃工具调用并保留非工具输出顺序() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        Fixture fixture = fixture(store);
+        ModelGateway gateway = streamGateway(request -> {
+            ModelStreamContext context = ModelStreamContext.from(request);
+            return List.of(
+                    new ModelOutputItemCompleted(
+                            context, 0, 0, "message-1", List.of(new ModelTextOutput("部分文本"))
+                    ),
+                    new ModelOutputItemCompleted(
+                            context, 1, 1, "call-1", List.of(new ModelToolCallOutput(
+                                    "call-1", "read_file", "{\"path\":\"README.md\"}"
+                            ))
+                    ),
+                    new ModelOutputItemCompleted(
+                            context, 2, 2, "reasoning-1", List.of(new ModelProviderStateOutput(
+                                    "fake", ModelProtocol.FAKE, "reasoning", "{}", true
+                            ))
+                    ),
+                    new ModelResponseTerminated(
+                            context,
+                            3,
+                            ModelStopReason.FAILED,
+                            ModelUsage.unknown(),
+                            List.of(
+                                    new ModelTextOutput("部分文本"),
+                                    new ModelProviderStateOutput(
+                                            "fake", ModelProtocol.FAKE, "reasoning", "{}", true
+                                    )
+                            )
+                    )
+            );
+        });
+        ModelInvocationRuntime runtime = runtime(gateway, store, event -> { });
+
+        ModelStep result = runtime.invoke(modelRequest(fixture, 1), CancellationSignal.NONE);
+
+        assertEquals(ModelStopReason.FAILED, result.stopReason());
+        assertEquals(
+                List.of(ModelTextOutput.class, ModelProviderStateOutput.class),
+                result.outputs().stream().map(Object::getClass).toList()
+        );
+    }
+
+    /** 创建使用主动拉取事件流的测试模型网关。 */
+    private static ModelGateway streamGateway(
+            Function<ModelRequest, List<? extends ModelResponseEvent>> events
+    ) {
+        return new ModelGateway() {
+            /** 本测试只允许 Runtime 使用类型化流入口。 */
+            @Override
+            public ModelStep generate(ModelRequest request, CancellationSignal cancellationSignal) {
+                throw new AssertionError("不应调用同步模型入口");
+            }
+
+            /** 返回由测试事件构成的确定性拉取流。 */
+            @Override
+            public ModelResponseStream openStream(
+                    ModelRequest request,
+                    CancellationSignal cancellationSignal
+            ) {
+                return ModelResponseStream.fromEvents(events.apply(request));
+            }
+        };
+    }
+
+    /** 创建不重试的模型调用 Runtime，便于测试单次流的裁决结果。 */
+    private static ModelInvocationRuntime runtime(
+            ModelGateway gateway,
+            InMemoryAgentStateStore store,
+            dev.infinityagent.model.stream.ModelStreamObserver observer
+    ) {
+        return new ModelInvocationRuntime(
+                gateway,
+                store,
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                0,
+                Duration.ofMillis(1),
+                Duration.ofMillis(1),
+                (duration, signal) -> { },
+                observer
+        );
     }
 
     /** 创建带活动任务和模型运行步骤的持久化测试夹具。 */

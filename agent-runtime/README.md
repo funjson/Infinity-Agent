@@ -130,9 +130,14 @@ fresh input 已完成首次采样？
     ↓
 仅把变化 Section 注入 Transcript
     ↓
-模型采样
+ModelInvocationRuntime 打开 ModelResponseStream
     ↓
-分类完整文本、Provider State 与 Tool Call
+逐条拉取类型化事件
+    ├── 文本/工具参数 delta：只交给安全观察器
+    ├── Output Item Completed：按供应商顺序暂存权威完成项
+    └── Completed/Terminated：形成一次归一化 ModelStep
+    ↓
+按原始顺序分类文本、Provider State 与 Tool Call
     ↓
 把同一次模型响应的文本、私有状态和全部 Tool Call 作为一个批次持久化
     ↓
@@ -143,7 +148,18 @@ ToolCallRuntime 并行/排他执行
 继续采样或终结 Turn
 ```
 
-最终模型输出先把完整输出批次与 Step=`FINAL_READY` 原子提交。`RegularSessionTask` 只把
+瞬时 delta 不进入 Transcript，也不能触发工具执行；观察器发生异常时 Runtime 只记录安全事件并
+继续消费供应商流，不把 UI 或诊断故障误判为模型调用失败。采样必须收到一个明确的正常或非正常
+终态；terminal 前物理 EOF、完成项序号冲突、重复终态以及停止原因与工具调用不一致都会失败关闭。
+
+Codex 的 Responses 路径会在 `OutputItemDone` 到达时记录完成项，并可立即建立工具 Future；
+`response.completed` 只结束本次 sampling，之后仍会等待工具结果并判断是否继续同一 Turn。
+Infinity 当前虽然在 SPI 中保留 `ModelOutputItemCompleted`，但 `ModelInvocationRuntime` 会先缓存
+完成项，直到收到明确 terminal 才把一个 `ModelStep` 交给 `RegularSessionTask`；后者再原子持久化
+`ModelOutputBatch` 并派发工具。这是为多供应商统一语义和 MySQL 崩溃恢复采用的
+**Infinity 工程适配**，不声称具有 Codex 在采样尚未结束时启动工具的相同延迟特性。
+
+最终模型输出先把有序输出批次与 Step=`FINAL_READY` 原子提交。`RegularSessionTask` 只把
 最终 Step 标识和已持久化文本交还 Harness，不单独完成 Step。Harness 随后调用
 `finalizeFinalResponse`：存储层在同一 Task/Thread 锁与事务中完成 Step、推进
 `lastCompletedStep`，再检查晚到 Steer。没有 pending input 时同步完成 Task/Turn/Thread；
@@ -154,7 +170,7 @@ ToolCallRuntime 并行/排他执行
 `FINAL_READY` 是 Infinity 跨进程恢复检查点，对应 Codex 已完成 sampling、尚未结束 Turn
 收口的窗口，不声称 Codex 存在同名状态。
 
-当协议适配器返回 `MAX_OUTPUT` 或 `FAILED` 时，该次响应不是可继续执行的完整采样。
+当模型流返回 `ModelResponseTerminated(MAX_OUTPUT/FAILED)` 时，该次响应不是可继续执行的正常采样。
 `RegularSessionTask` 只收集已完成文本与可回放 Provider State，并忽略该响应中全部 Tool Call；
 `AgentHarness` 随后以 `finalizeModelResponseFailure` 在同一原子边界内追加安全完成项、把
 Step/Task/Turn/Thread 终结为 `FAILED` 并释放 Active Turn。该分支不进入
@@ -192,6 +208,11 @@ Codex 可验证的参考语义是：取消令牌只接受一次取消，Session 
 终止，并最终只发布一个 Turn 中断终态。`INTERRUPTING`、task attempt、MySQL 行锁以及
 `TASK_CANCELLATION_REQUESTED` 是为多 JVM 持久化该顺序增加的 **Infinity 工程适配**，
 不声明 Codex 使用同名数据库状态或审计事件。
+
+阻塞中的模型流不能只依赖下一次轮询观察取消。`CancellationTokenSource` 支持注册一次性取消
+回调；模型协议适配器用该回调关闭底层 HTTP/SSE Stream，使当前阻塞读取退出。注册句柄离开
+作用域时撤销尚未触发的回调，取消已经发生时则立即执行。单个资源关闭失败不得阻止其他取消
+回调，也不得把供应商异常正文写入日志。
 
 中断标记使用 `TranscriptEntryType.CONTEXT` 持久化，并以
 `<turn_aborted>...</turn_aborted>` 包裹。它明确告诉下一次模型采样：用户主动中断了
@@ -264,6 +285,8 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 - `infinity.agent.final_response.lost_race`：最终响应收口失去 task attempt 或状态裁决权，只重读持久化赢家。
 - `infinity.agent.model.response_terminated`：采样以 `MAX_OUTPUT/FAILED` 终止，只记录错误码与各类项目数量。
 - `infinity.agent.model.response_failure_finalized`：安全完成项与失败聚合已在同一存储边界内收口。
+- `infinity.agent.model.stream_observer_failed`：增量观察器失败但采样继续；只记录事件类型、模型重试 attempt 和异常类型，不记录 delta 或响应正文。
+- `infinity.agent.model.stream_close_failed`：SDK 流资源关闭失败；只记录协议和异常类型，不覆盖 sampling 主裁决。
 - `infinity.agent.recovery.model_incompatible`：当前节点模型快照不兼容，恢复器在抢占 Lease 前跳过任务；只记录 attempt 与稳定漂移分类。
 
 ## 5. 类说明
@@ -280,7 +303,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 
 | 类 | 职责 |
 |---|---|
-| `CancellationTokenSource` | 同时承担取消触发者和 `CancellationSignal` 观察者，保存稳定中断原因。 |
+| `CancellationTokenSource` | 同时承担取消触发者和 `CancellationSignal` 观察者，保存稳定中断原因，并以一次性回调主动关闭阻塞资源。 |
 | `TaskAbortReason` | 区分用户中断、远端中断、Lease 丢失、关闭和重启中断。 |
 | `ToolAbortSummary` | 统计中断时派发前取消与派发后未知的工具数量。 |
 
@@ -319,7 +342,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 
 | 类 | 职责 |
 |---|---|
-| `ModelInvocationRuntime` | 执行模型调用、分类可重试异常、实施指数退避并记录事件。 |
+| `ModelInvocationRuntime` | 打开并拉取 `ModelResponseStream`，隔离瞬时观察事件，按序聚合权威完成项，校验明确终态，并统一执行可重试异常分类与指数退避。 |
 | `TranscriptMapper` | 把持久化 Transcript 重建为 Provider 无关消息。 |
 | `TurnModelSnapshotResolver` | 创建包含可信基础指令但不含 Provider 凭证的 Task 模型快照；恢复或采样前验证当前节点兼容，并从持久化快照重建 `ModelInfo`。 |
 
@@ -375,7 +398,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `TranscriptWrite` | 在聚合命令中承载一条待追加的模型可见历史，关联标识和 attempt 由外层事务统一提供。 |
 | `ItemWrite` | 在聚合命令中承载一条待追加的生命周期事件，避免调用方混入其他 Task 数据。 |
 | `ModelStepPreparation` | 在模型请求前原子提交 Step、不可变世界状态，以及按 `CONTEXT → USER` 排序的模型历史。 |
-| `ModelOutputBatch` | 在工具派发前原子提交一次模型响应完整输出的命令。 |
+| `ModelOutputBatch` | 在工具派发前原子提交一次已经收到明确 terminal 的有序模型输出命令；该批次化是 Infinity 的恢复适配。 |
 | `ModelResponseFailureFinalization` | 在同一事务中持久化非正常模型响应的已完成输出、关闭 Step 并终结 Task/Turn/Thread。 |
 | `FinalResponseFinalization` | 在同一事务中完成 FINAL_READY Step、推进任务进度并裁决成功终态或继续晚到 Steer。 |
 | `TaskFinalization` | 原子收口 Task、Turn、Thread、终态历史并释放 Active Turn 槽位的命令。 |
@@ -406,6 +429,9 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 15. Turn 创建时把 `ModelInfo` 转成包含可信基础指令但不含 Provider 凭证的 `TaskModelSnapshot` 并随 Task 持久化；恢复节点在认领 Lease 前校验协议、基础指令、四个能力位、Profile 与 Route，采样时从持久化快照重建 `ModelInfo`。基础指令变化稳定分类为 `BASE_INSTRUCTIONS_CHANGED`，API Key 轮换不构成漂移。
 16. `ModelProviderStateOutput` 按模型原始输出顺序追加为 `PROVIDER_STATE` Transcript，`TranscriptMapper` 只重建带完整归属元数据的 `ProviderStateMessage`。
 17. 跨 JVM START 竞争只有一个任务可以占用 Active Turn 槽位；失败方只允许对胜出任务进行一次条件 Steer，其他持久化异常必须失败。
+18. 模型 delta 只用于观察，不能直接写入 Transcript、创建 Tool Ledger 或触发工具 Handler；只有协议确认完成的输出项才可进入最终批次。
+19. 一次采样必须收到唯一明确 terminal；terminal 前 EOF 不得被当作成功，非正常 terminal 中的工具调用不得执行。
+20. 观察器异常与模型传输异常彼此隔离；观察器失败不得消耗模型重试预算，日志不得包含增量正文。
 
 Codex 在内存 TurnContext 中直接持有 `ModelInfo` 与 Model Provider，并把 base instructions 作为
 请求顶层指令和 Session 恢复事实。Infinity 为 Java/MySQL 跨进程恢复持久化包含基础指令但无 Provider

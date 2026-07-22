@@ -24,7 +24,8 @@ dev.infinityagent.model
 ├── message      统一消息历史
 ├── output       统一采样结果
 ├── protocol     外部协议类型
-└── request      统一采样请求
+├── request      统一采样请求
+└── stream       供应商无关的拉取式采样事件
 ```
 
 ## 4. 类说明
@@ -33,7 +34,7 @@ dev.infinityagent.model
 
 | 类 | 职责 |
 |---|---|
-| `ModelGateway` | Runtime 调用任意模型 Provider 的唯一入口。实现需要支持取消并返回统一 `ModelStep`。 |
+| `ModelGateway` | Runtime 调用任意模型 Provider 的唯一入口。`openStream` 提供拉取式事件流；仅实现同步 `generate` 的 Gateway 会由默认方法合成相同的权威完成项与终态。 |
 | `ModelProviderCatalog` | 为管理界面或诊断提供供应商发现；不能授权 Thread，也不能替代精确 `ModelInfoCatalog`。 |
 
 ### protocol 与 exception
@@ -72,9 +73,41 @@ dev.infinityagent.model
 | `ModelTextOutput` | 普通助手文本输出。 |
 | `ModelToolCallOutput` | 结构化工具调用输出。 |
 | `ModelProviderStateOutput` | 供应商返回且后续 Turn 需要保真的有序不透明状态。 |
-| `ModelStep` | 一次完整采样，包含多个输出项、停止原因和 Token 用量。 |
+| `ModelStep` | Runtime 在收到明确采样终态后得到的归一化结果，包含有序输出项、停止原因和 Token 用量。 |
 | `ModelStopReason` | 区分最终回答、需要工具、长度限制等停止原因。 |
 | `ModelUsage` | 统一记录输入、缓存输入、输出和推理 Token。 |
+
+### stream
+
+模型流分成“瞬时观察事件”“权威完成项”和“采样终态”三层：
+
+| 类 | 职责 |
+|---|---|
+| `ModelResponseEvent` | 所有拉取式采样事件的密封父接口。 |
+| `ModelStreamEvent` | 只用于实时观察的瞬时增量父接口，不是可恢复事实。 |
+| `ModelTextDelta` | 文本增量，使用 `outputIndex + contentIndex` 标识所属输出位置。 |
+| `ModelToolArgumentsDelta` | 工具参数增量，使用统一 `outputIndex` 隔离并行工具调用；Responses 对应 `response.output_index`，Chat 对应 `tool_call.index`。 |
+| `ModelOutputItemCompleted` | 一个供应商输出项已经完整形成的权威事件，保留事件序号、输出位置、供应商 Item ID 和归一化输出。 |
+| `ModelResponseCompleted` | 一次采样正常结束的明确终态，停止原因只能是 `FINAL` 或 `TOOL_CALLS`。它不等同于整个 Turn 已经完成。 |
+| `ModelResponseTerminated` | 一次采样以 `MAX_OUTPUT` 或 `FAILED` 非正常结束的统一终态，并携带最终状态确认可保留的非工具输出。 |
+| `ModelResponseStream` | 通过 `next` 拉取事件，并通过 `close` 释放底层 HTTP/SSE 资源；返回空值只表示物理 EOF，不表示采样成功。 |
+| `ModelStreamObserver` | 接收瞬时增量用于 UI 或诊断；观察器失败不能影响模型重试、持久化或任务终态。 |
+| `ModelStreamContext` | 为增量事件关联 Thread、Turn、Task、Step 和模型重试 attempt，不携带 Prompt 或响应正文摘要。 |
+
+事件顺序契约：
+
+```text
+零到多个 delta / ModelOutputItemCompleted（终态前可以交错）
+        ↓
+ModelResponseCompleted 或 ModelResponseTerminated（必须且只能一个）
+```
+
+`ModelInvocationRuntime` 只有收到明确终态才会形成最终 `ModelStep`。终态前物理 EOF、重复终态、
+完成项顺序冲突或正常停止原因与工具调用不一致都属于协议错误；半截 Tool Arguments 永远不能成为
+可执行工具调用。正常终态使用已经到达的完成项；非正常终态则以
+`ModelResponseTerminated.retainedOutputs` 明确授权的安全非工具输出替代此前临时聚合结果。同步
+Gateway 通过 `ModelResponseStream.fromStep` 产生同一套完成项和终态，因而 Runtime 不需要维护
+两条采样状态机。
 
 ### 4.1 停止原因契约
 
@@ -95,9 +128,10 @@ dev.infinityagent.model
 
 1. 新建独立 Adapter 模块；
 2. 实现 `ModelGateway`；
-3. 将厂商请求和响应映射为本模块类型；
-4. 保留厂商特有但后续轮次必须回放的扩展字段；
-5. 不把厂商 SDK 类型泄漏到 `agent-runtime`。
+3. 将厂商请求、瞬时增量、权威完成项和终态映射为本模块类型；
+4. 明确供应商是否存在等价的完成项事件；没有时只能在协议能够证明完整响应后合成；
+5. 保留厂商特有但后续轮次必须回放的扩展字段；
+6. 不把厂商 SDK 类型泄漏到 `agent-runtime`。
 
 ## 6. 构建与测试
 

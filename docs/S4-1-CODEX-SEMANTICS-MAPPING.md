@@ -1,5 +1,8 @@
 # S4.1 Codex 参考语义与 Infinity Agent 映射
 
+> 本文记录 S4.1 当时的同步模型边界。S4.2 已增加真实流式协议，当前语义见
+> [S4.2 Codex 流式模型语义映射](S4-2-CODEX-STREAMING-MAPPING.md)。
+
 ## 1. 文档目的
 
 Infinity Agent 用于学习 Codex 的 Agent 架构，不以逐类翻译 Rust 源码为目标，也不凭空增加产品能力。

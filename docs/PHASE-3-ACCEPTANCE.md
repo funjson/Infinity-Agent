@@ -1,5 +1,8 @@
 # 阶段三验收标准：真实模型双协议适配
 
+> 本文是阶段三同步双协议交付的历史记录。真实流式协议由
+> [S4.2 流式语义映射](S4-2-CODEX-STREAMING-MAPPING.md) 后续扩展。
+
 ## 1. 阶段目标
 
 阶段三把真实模型接入 Agent Runtime，同时保持 Runtime 与具体 SDK、Endpoint 和供应商参数解耦。

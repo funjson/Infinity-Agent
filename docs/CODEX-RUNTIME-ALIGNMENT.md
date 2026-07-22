@@ -95,9 +95,12 @@ TranscriptMapper
 普通赋值创建额外抽象；`CollectedModelOutput` 只是同一次 sampling response 的阶段数据，
 不作为新的领域概念或 Codex 类型映射。
 
-当前 Infinity 模型网关仍是同步响应基线：只有完整 `ModelStep` 返回后才提交输出批次，
-尚未复现 Codex 的流式增量事件。该差异属于明确未完成边界，不能把同步 SDK 调用描述成
-“已对齐流式输出”。
+S4.2 已把同步与真实供应商流统一为 `ModelResponseStream` 拉取契约：delta 只进入观察器，
+`ModelOutputItemCompleted` 表示权威完整项，明确 terminal 才结束 sampling，terminal 前 EOF
+按传输失败处理。Codex 可在 `OutputItemDone` 时记录 Item 并启动工具 Future；Infinity 当前
+仍缓存完成项，待 terminal 后原子写入 `ModelOutputBatch` 再派发工具。这是为 Chat 兼容协议、
+MySQL 事务和跨进程恢复保留的 **Infinity 工程适配**。详细证据与差异见
+`S4-2-CODEX-STREAMING-MAPPING.md`。
 
 ## 4. Step Context Snapshot 与漂移
 

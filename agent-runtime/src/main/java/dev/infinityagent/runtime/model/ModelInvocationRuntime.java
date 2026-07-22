@@ -1,19 +1,37 @@
 package dev.infinityagent.runtime.model;
 
 import dev.infinityagent.logging.InfinityLogger;
+import dev.infinityagent.logging.AgentLogContext;
 import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.support.Sleeper;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.cancellation.CancellationSignal;
 import dev.infinityagent.model.exception.ModelException;
+import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.model.output.ModelOutput;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.output.ModelStep;
+import dev.infinityagent.model.output.ModelStopReason;
+import dev.infinityagent.model.output.ModelToolCallOutput;
+import dev.infinityagent.model.stream.ModelOutputItemCompleted;
+import dev.infinityagent.model.stream.ModelResponseCompleted;
+import dev.infinityagent.model.stream.ModelResponseEvent;
+import dev.infinityagent.model.stream.ModelResponseStream;
+import dev.infinityagent.model.stream.ModelResponseTerminated;
+import dev.infinityagent.model.stream.ModelStreamEvent;
+import dev.infinityagent.model.stream.ModelStreamContext;
+import dev.infinityagent.model.stream.ModelStreamObserver;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -29,6 +47,7 @@ public final class ModelInvocationRuntime {
     private final Duration initialDelay;
     private final Duration maximumDelay;
     private final Sleeper sleeper;
+    private final ModelStreamObserver streamObserver;
     /**
      * 创建模型调用运行时，并校验重试次数、退避区间、状态存储和时钟依赖。
      */
@@ -41,10 +60,51 @@ public final class ModelInvocationRuntime {
             Duration maximumDelay,
             Sleeper sleeper
     ) {
+        this(
+                modelGateway,
+                stateStore,
+                clock,
+                maxRetries,
+                initialDelay,
+                maximumDelay,
+                sleeper,
+                ModelStreamObserver.NONE
+        );
+    }
+
+    /**
+     * 创建带模型增量观察器的调用运行时。
+     *
+     * <p>观察器不改变重试、持久化或完成裁决。每个事件携带 model attempt，外部消费者
+     * 必须按尝试隔离显示内容，不能把失败尝试和重试尝试合并。</p>
+     *
+     * @param modelGateway 供应商无关模型网关
+     * @param stateStore 运行时事实存储
+     * @param clock 统一时钟
+     * @param maxRetries 最大重试次数
+     * @param initialDelay 初始重试延迟
+     * @param maximumDelay 最大重试延迟
+     * @param sleeper 可观察取消的等待实现
+     * @param streamObserver 模型增量观察器
+     */
+    public ModelInvocationRuntime(
+            ModelGateway modelGateway,
+            AgentStateStore stateStore,
+            Clock clock,
+            int maxRetries,
+            Duration initialDelay,
+            Duration maximumDelay,
+            Sleeper sleeper,
+            ModelStreamObserver streamObserver
+    ) {
         this.modelGateway = Objects.requireNonNull(modelGateway, "modelGateway must not be null");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper must not be null");
+        this.streamObserver = Objects.requireNonNull(
+                streamObserver,
+                "streamObserver must not be null"
+        );
         if (maxRetries < 0) {
             throw new IllegalArgumentException("maxRetries must be non-negative");
         }
@@ -88,7 +148,7 @@ public final class ModelInvocationRuntime {
                 );
             }
             try {
-                return modelGateway.generate(request, cancellationSignal);
+                return consumeModelStream(request, cancellationSignal);
             } catch (ModelException failure) {
                 if (!failure.retryable() || attempt > maxRetries) {
                     throw failure;
@@ -126,6 +186,141 @@ public final class ModelInvocationRuntime {
                 attempt++;
             }
         }
+    }
+
+    /**
+     * 主动拉取并裁决一次类型化模型响应流。
+     *
+     * <p>瞬时 delta 只交给安全观察器；完整输出项由当前调用栈聚合，不能被观察器异常
+     * 吞掉。sampling 只有收到明确的正常或非正常终态才返回 {@link ModelStep}，物理 EOF
+     * 不能替代协议终态。</p>
+     */
+    private ModelStep consumeModelStream(
+            ModelRequest request,
+            CancellationSignal cancellationSignal
+    ) {
+        List<ModelOutput> completedOutputs = new ArrayList<>();
+        Set<Long> outputIndexes = new HashSet<>();
+        Set<String> providerItemIds = new HashSet<>();
+        ModelStreamObserver safeStreamObserver = safeObserver(request);
+        long lastSequence = -1;
+
+        try (ModelResponseStream stream = modelGateway.openStream(request, cancellationSignal)) {
+            while (true) {
+                cancellationSignal.throwIfCancellationRequested();
+                Optional<ModelResponseEvent> next = stream.next(cancellationSignal);
+                if (next.isEmpty()) {
+                    throw new ModelException(
+                            ModelErrorKind.RETRYABLE_TRANSPORT,
+                            "模型流在 sampling 终态前结束"
+                    );
+                }
+                ModelResponseEvent event = next.orElseThrow();
+                validateEventEnvelope(request, event, lastSequence);
+                lastSequence = event.sequence();
+
+                if (event instanceof ModelStreamEvent observation) {
+                    safeStreamObserver.onEvent(observation);
+                    continue;
+                }
+                if (event instanceof ModelOutputItemCompleted completed) {
+                    if (!outputIndexes.add(completed.outputIndex())
+                            || !providerItemIds.add(completed.providerItemId())) {
+                        throw new ModelException(
+                                ModelErrorKind.FATAL,
+                                "模型流返回重复的完整输出项"
+                        );
+                    }
+                    // 只有 OutputItemCompleted 才能进入权威聚合；Added 和 delta 永不形成工具事实。
+                    completedOutputs.addAll(completed.outputs());
+                    continue;
+                }
+                if (event instanceof ModelResponseCompleted completed) {
+                    validateNormalTerminal(completedOutputs, completed.stopReason());
+                    return new ModelStep(
+                            List.copyOf(completedOutputs),
+                            completed.stopReason(),
+                            completed.usage()
+                    );
+                }
+                if (event instanceof ModelResponseTerminated terminated) {
+                    // failed/incomplete 已经是供应商终态，不属于可重试传输异常。文本和
+                    // Provider State 可以交给 Harness 审计收口，但即使 Function Call
+                    // 曾经完整到达，也不能在非正常 sampling 后跨过工具派发边界。
+                    return new ModelStep(
+                            terminated.retainedOutputs(),
+                            terminated.stopReason(),
+                            terminated.usage()
+                    );
+                }
+                throw new ModelException(
+                        ModelErrorKind.FATAL,
+                        "Runtime 不支持的模型响应事件：" + event.getClass().getSimpleName()
+                );
+            }
+        }
+    }
+
+    /**
+     * 校验事件归属当前模型尝试且序号严格递增。
+     */
+    private static void validateEventEnvelope(
+            ModelRequest request,
+            ModelResponseEvent event,
+            long lastSequence
+    ) {
+        if (!event.context().equals(ModelStreamContext.from(request))) {
+            throw new ModelException(ModelErrorKind.FATAL, "模型流事件归属与当前请求不一致");
+        }
+        if (event.sequence() <= lastSequence) {
+            throw new ModelException(ModelErrorKind.FATAL, "模型流事件序号没有严格递增");
+        }
+    }
+
+    /**
+     * 校验正常终态与已完成工具项是否一致。
+     */
+    private static void validateNormalTerminal(
+            List<ModelOutput> outputs,
+            ModelStopReason stopReason
+    ) {
+        boolean hasToolCall = outputs.stream().anyMatch(ModelToolCallOutput.class::isInstance);
+        if (hasToolCall != (stopReason == ModelStopReason.TOOL_CALLS)) {
+            throw new ModelException(
+                    ModelErrorKind.FATAL,
+                    "模型正常终态与已完成工具调用不一致"
+            );
+        }
+    }
+
+    /**
+     * 把外部流观察器包装为不会改变模型采样结果的安全观察边界。
+     *
+     * <p>流事件只用于展示和可观测性。若 UI、SSE 广播或其他观察者抛出异常，不能把
+     * 它误判为供应商传输错误并触发重复付费的模型重试。失败只写入不含增量正文的
+     * 结构化日志，完整 {@link ModelStep} 仍按原调用继续组装。</p>
+     *
+     * @param request 当前模型尝试
+     * @return 隔离观察器异常的包装器
+     */
+    private ModelStreamObserver safeObserver(ModelRequest request) {
+        AgentLogContext logContext = AgentLogContext
+                .task(request.threadId(), request.turnId(), request.taskId())
+                .withStep(request.stepId());
+        return event -> {
+            try {
+                streamObserver.onEvent(event);
+            } catch (RuntimeException observerFailure) {
+                // 这里只记录事件类型、尝试号和异常类型，禁止记录文本或工具参数增量。
+                LOGGER.warn(
+                        "infinity.agent.model.stream_observer_failed",
+                        logContext,
+                        "eventType=" + event.getClass().getSimpleName()
+                                + " modelAttempt=" + request.modelAttempt()
+                                + " errorType=" + observerFailure.getClass().getSimpleName()
+                );
+            }
+        };
     }
 
     /**

@@ -88,6 +88,7 @@ final class ModelGatewayConfigurationTest {
                         "https://example.invalid/v1",
                         "sensitive-api-key",
                         Duration.ofSeconds(30),
+                        true,
                         null,
                         List.of()
                 );

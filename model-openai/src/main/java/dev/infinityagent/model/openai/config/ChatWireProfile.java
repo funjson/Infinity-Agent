@@ -13,13 +13,15 @@ import java.util.Objects;
  * @param parallelToolCallsParameter 是否允许发送 parallel_tool_calls
  * @param strictToolSchemaParameter 是否允许发送 Function.strict
  * @param reasoningContentReplay 是否允许回放 reasoning_content
+ * @param streamUsageParameter 是否允许发送 stream_options.include_usage
  */
 public record ChatWireProfile(
         ChatInstructionRole instructionRole,
         ChatTokenLimitField tokenLimitField,
         boolean parallelToolCallsParameter,
         boolean strictToolSchemaParameter,
-        boolean reasoningContentReplay
+        boolean reasoningContentReplay,
+        boolean streamUsageParameter
 ) {
     /**
      * 校验线协议枚举完整。
@@ -40,6 +42,7 @@ public record ChatWireProfile(
                 ChatTokenLimitField.MAX_TOKENS,
                 false,
                 false,
+                false,
                 false
         );
     }
@@ -50,9 +53,10 @@ public record ChatWireProfile(
      * @return 稳定协议描述
      */
     public String fingerprintSource() {
-        return "chat-wire-v1\n" + instructionRole + "\n" + tokenLimitField + "\n"
+        return "chat-wire-v2\n" + instructionRole + "\n" + tokenLimitField + "\n"
                 + parallelToolCallsParameter + "\n"
                 + strictToolSchemaParameter + "\n"
-                + reasoningContentReplay;
+                + reasoningContentReplay + "\n"
+                + streamUsageParameter;
     }
 }

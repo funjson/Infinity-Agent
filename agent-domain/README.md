@@ -27,7 +27,7 @@ control-plane / store-mysql / agent-runtime
 
 ```text
 dev.infinityagent.domain
-├── cancellation   协作式取消
+├── cancellation   协作式取消、取消回调与资源关闭注册
 ├── model          模型引用
 ├── task           任务、步骤和输入队列
 ├── thread         会话聚合
@@ -57,8 +57,12 @@ AgentThread
 
 | 类 | 职责 |
 |---|---|
-| `CancellationSignal` | 模型调用、工具执行和调度等待共同观察的协作式取消接口。 |
+| `CancellationSignal` | 模型调用、工具执行和调度等待共同观察的协作式取消接口；除主动检查外，还允许阻塞资源注册取消回调。 |
+| `CancellationRegistration` | 一次取消回调注册句柄。关闭句柄只撤销尚未触发的回调，不等同于触发任务取消。 |
 | `CancellationRequestedException` | 执行单元观察到取消请求后主动退出时使用的控制流异常。 |
+
+取消回调只允许发出快速、幂等、非阻塞的资源关闭请求，不能等待远程任务结束或执行补偿。
+宽限期、工具清算和强制终止仍由 Runtime/Harness 所有者调用栈负责。
 
 ### model
 
@@ -123,6 +127,8 @@ AgentThread
 - `ModelRef` 与 `WorkspaceRef` 在领域边界再次校验长度，HTTP 校验不能替代非 HTTP 调用的持久化约束。
 - `TaskModelSnapshot` 是 Task 的模型执行契约事实；恢复节点只能证明自己兼容，不能用当前目录覆盖该快照。可信基础指令必须按原文冻结，但 `toString()` 与指纹源只能使用脱敏标记或 SHA-256；API Key 不得进入领域对象。
 - 动态工作区修订不是 Task 或 Turn 的创建事实。只有在模型采样前捕获并持久化的 `AgentStep.workspaceRevision` 与对应 `WorldStateSnapshot` 才能用于工具执行和恢复校验。
+- 取消只允许从未取消转为已取消一次。回调应在取消发生后至多执行一次；注册发生在已经取消的信号上时必须立即执行，以关闭尚在阻塞读取的模型流或其他资源。
+- 取消回调由执行边界负责清理，单个回调失败不得阻止其他回调接收取消。回调正文和失败消息不得进入结构化日志。
 
 基础指令正文属于可信配置层，不是普通 Transcript 消息，也不是仓库项目指令。V8 前任务没有该事实，
 恢复时必须失败关闭，不能从当前配置补写。`TaskModelSnapshotSecurityTest` 验证正文不会进入安全摘要，

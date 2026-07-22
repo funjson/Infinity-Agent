@@ -44,6 +44,7 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
      * @param baseUrl 请求基础地址
      * @param apiKey 环境变量注入的访问凭证
      * @param timeout 单次请求超时
+     * @param streaming 是否使用供应商流式端点
      * @param chatWire Chat Completions 线协议差异
      * @param models 该连接允许使用的静态模型能力目录
      */
@@ -53,6 +54,7 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
             String baseUrl,
             String apiKey,
             Duration timeout,
+            Boolean streaming,
             ChatWireProperties chatWire,
             List<ModelProperties> models
     ) {
@@ -80,7 +82,8 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
                     Objects.requireNonNull(protocol, "protocol 不能为空"),
                     baseUrl,
                     apiKey,
-                    timeout == null ? Duration.ofMinutes(2) : timeout
+                    timeout == null ? Duration.ofMinutes(2) : timeout,
+                    streaming == null || Boolean.TRUE.equals(streaming)
             );
         }
 
@@ -113,6 +116,7 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
                     + ", protocol=" + protocol
                     + ", baseUrl=***"
                     + ", apiKey=***, timeout=" + timeout
+                    + ", streaming=" + streaming
                     + ", chatWire=" + chatWire
                     + ", models=" + safeModels().stream().map(ModelProperties::modelId).toList() + "]";
         }
@@ -126,13 +130,15 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
      * @param parallelToolCallsParameter 是否支持 parallel_tool_calls 参数
      * @param strictToolSchemaParameter 是否支持 Function.strict 参数
      * @param reasoningContentReplay 是否支持 reasoning_content 回放
+     * @param streamUsageParameter 是否支持 stream_options.include_usage 参数
      */
     public record ChatWireProperties(
             ChatInstructionRole instructionRole,
             ChatTokenLimitField tokenLimitField,
             Boolean parallelToolCallsParameter,
             Boolean strictToolSchemaParameter,
-            Boolean reasoningContentReplay
+            Boolean reasoningContentReplay,
+            Boolean streamUsageParameter
     ) {
         /**
          * 转换为模型适配模块使用的不可变线协议配置。
@@ -145,7 +151,8 @@ public record InfinityModelProperties(Map<String, ProviderProperties> providers)
                     tokenLimitField == null ? ChatTokenLimitField.MAX_TOKENS : tokenLimitField,
                     Boolean.TRUE.equals(parallelToolCallsParameter),
                     Boolean.TRUE.equals(strictToolSchemaParameter),
-                    Boolean.TRUE.equals(reasoningContentReplay)
+                    Boolean.TRUE.equals(reasoningContentReplay),
+                    Boolean.TRUE.equals(streamUsageParameter)
             );
         }
     }

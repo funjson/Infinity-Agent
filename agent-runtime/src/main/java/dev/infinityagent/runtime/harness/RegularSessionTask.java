@@ -49,7 +49,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * 实现普通编码 Agent 的模型采样、工具执行和安全点循环。
+ * 实现普通 Agent Task 的模型采样、工具执行和安全点循环。
  */
 public final class RegularSessionTask implements SessionTask {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(RegularSessionTask.class);
@@ -384,7 +384,7 @@ public final class RegularSessionTask implements SessionTask {
      *
      * @param context 当前任务执行依赖
      * @param modelStep 完整模型响应
-     * @return 已分类输出；同类文本、Provider State 和 Tool Call 各自保持原始顺序
+     * @return 已分类输出；所有类型共同保持模型原始全局顺序
      */
     private static CollectedModelOutput collectModelOutput(
             TaskExecutionContext context,
@@ -411,9 +411,29 @@ public final class RegularSessionTask implements SessionTask {
                         EventPayloads.text("text", text.text()), outputAt
                 ));
             } else if (output instanceof ModelToolCallOutput toolCall) {
-                // MAX_OUTPUT/FAILED 可能携带不完整参数，因此这里只暂存 Provider 无关
-                // 调用对象，不能提前形成缺少 Tool Result 的悬空 Transcript。
+                if (modelStep.stopReason() != ModelStopReason.TOOL_CALLS) {
+                    // Runtime 的类型化事件裁决应当已经阻止该组合；这里保留第二道不变量，
+                    // 防止未来网关回归把半截或矛盾 Tool Call 写入 Transcript。
+                    throw new IllegalStateException("非 TOOL_CALLS 终态包含工具调用");
+                }
+                int callIndex = toolCalls.size();
                 toolCalls.add(toolCall);
+                Instant outputAt = context.clock().instant();
+                outputTranscripts.add(new TranscriptWrite(
+                        UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TOOL_CALL,
+                        toolCall.callId(), toolCall.toolName(), null,
+                        toolCall.argumentsJson(), outputAt
+                ));
+                outputItems.add(new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.TOOL_CALL,
+                        EventPayloads.toolCall(
+                                toolCall.callId(),
+                                toolCall.toolName(),
+                                Hashing.sha256(toolCall.argumentsJson()),
+                                callIndex
+                        ),
+                        outputAt
+                ));
             } else if (output instanceof ModelProviderStateOutput providerState) {
                 providerStateOutputCount++;
                 Instant outputAt = context.clock().instant();
@@ -511,30 +531,14 @@ public final class RegularSessionTask implements SessionTask {
             AgentStep persistedStep,
             CollectedModelOutput collected
     ) {
-        List<TranscriptWrite> transcripts = new ArrayList<>(collected.outputTranscripts());
-        List<ItemWrite> items = new ArrayList<>(collected.outputItems());
-        for (int callIndex = 0; callIndex < collected.toolCalls().size(); callIndex++) {
-            ModelToolCallOutput toolCall = collected.toolCalls().get(callIndex);
-            Instant outputAt = context.clock().instant();
-            transcripts.add(new TranscriptWrite(
-                    UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TOOL_CALL,
-                    toolCall.callId(), toolCall.toolName(), null,
-                    toolCall.argumentsJson(), outputAt
-            ));
-            items.add(new ItemWrite(
-                    UUID.randomUUID(), AgentItemType.TOOL_CALL,
-                    EventPayloads.toolCall(
-                            toolCall.callId(), toolCall.toolName(),
-                            Hashing.sha256(toolCall.argumentsJson()), callIndex
-                    ),
-                    outputAt
-            ));
-        }
         // 一次响应的全部调用必须先形成持久化事实，随后工具才允许跨过派发边界。
         Instant batchCompletedAt = context.clock().instant();
         boolean batchPersisted = store.persistModelOutputBatch(new ModelOutputBatch(
                 task.id(), step.stepId(), task.attempt(), StepStatus.MODEL_RUNNING,
-                StepStatus.TOOLS_RUNNING, transcripts, items, batchCompletedAt
+                StepStatus.TOOLS_RUNNING,
+                collected.outputTranscripts(),
+                collected.outputItems(),
+                batchCompletedAt
         ));
         if (!batchPersisted) {
             throw new IllegalStateException("模型输出批次失去 task attempt 写入权");
@@ -793,8 +797,8 @@ public final class RegularSessionTask implements SessionTask {
      * 停止原因裁决分开，避免主循环同时维护多个彼此相关的可变集合。</p>
      *
      * @param toolCalls 保持模型原始顺序的工具调用
-     * @param outputTranscripts 已完整形成、可以持久化的模型历史
-     * @param outputItems 已完整形成、可以持久化的生命周期事件
+     * @param outputTranscripts 按模型全局输出顺序形成的持久化历史
+     * @param outputItems 按模型全局输出顺序形成的生命周期事件
      * @param responseText 拼接后的最终文本
      * @param textOutputCount 文本输出项数量
      * @param providerStateOutputCount Provider State 输出项数量

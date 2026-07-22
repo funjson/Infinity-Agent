@@ -103,8 +103,8 @@ PowerShell 使用 `$env:INFINITY_MODEL_DEEPSEEK_ENABLED = "true"` 设置同一�
 
 | 类型 | 职责 |
 |---|---|
-| `InfinityModelProperties` | 绑定供应商启用状态、协议、基础地址、凭证和请求超时。 |
-| `ModelGatewayConfiguration` | 组装显式启用的 Responses 与 Chat Completions 网关，并创建统一路由。 |
+| `InfinityModelProperties` | 绑定供应商启用状态、协议、基础地址、凭证、请求超时和流式端点开关。未配置 `streaming` 时默认启用。 |
+| `ModelGatewayConfiguration` | 组装显式启用的 Responses 与 Chat Completions 网关，并创建同时支持同步调用与 `openStream` 的统一路由。 |
 
 启用 Provider 时必须显式登记 `model-id` 及其能力；`AgentFacade` 在解析工作区或写入 Thread 前按
 `providerId + modelId` 精确校验，不允许仅通过 Provider 存在性放行未登记模型。
@@ -114,6 +114,35 @@ PowerShell 使用 `$env:INFINITY_MODEL_DEEPSEEK_ENABLED = "true"` 设置同一�
 
 `InfinityModelProperties.ProviderProperties#toString()` 和 `OpenAiProviderConfig#toString()` 都必须脱敏 API Key；
 `InfinityModelProperties.ModelProperties#toString()` 必须脱敏基础指令；不得将 Prompt、供应商凭证或原始响应写入日志、Transcript 或配置指纹。
+
+供应商流式模式通过下列环境变量分别控制，默认值均为 `true`：
+
+```text
+OPENAI_STREAMING
+DEEPSEEK_STREAMING
+GLM_STREAMING
+KIMI_STREAMING
+VLLM_STREAMING
+```
+
+Chat 兼容端点是否接受 `stream_options.include_usage` 不能通过供应商名称猜测，必须使用
+经过真实协议验证的显式 Wire Profile 开关：
+
+```text
+DEEPSEEK_STREAM_USAGE_PARAMETER
+GLM_STREAM_USAGE_PARAMETER
+KIMI_STREAM_USAGE_PARAMETER
+```
+
+默认均为 `false`；未开启时流式 Token Usage 允许为未知值，不发送可能被兼容端点拒绝的扩展字段。
+
+`streaming=false` 只切换供应商传输方式，不创建第二套 Runtime 状态机；同步 `ModelStep` 会由
+`ModelGateway` 默认桥接为权威完成项与采样终态。流式模式参与不含凭证的 Provider Route 指纹，
+因而旧 Task 恢复时如果该模式变化，会由模型配置漂移门禁阻断，而不是静默改变执行契约。
+
+当前控制面会在内部消费真实供应商流，但尚未向 HTTP 客户端暴露模型 delta SSE。默认
+`ModelInvocationRuntime` 使用空观察器；后续客户端事件转发必须显式注入 `ModelStreamObserver`，
+且观察器失败不能影响模型采样、重试或持久化事实。
 
 例如 DeepSeek 的模型登记必须同时提供：
 

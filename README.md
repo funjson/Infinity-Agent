@@ -8,7 +8,7 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 
 ```text
 版本：0.5.0-SNAPSHOT
-交付：阶段四 Context Harness 与代码仓库只读能力
+当前工作分支：阶段 4.2 真实流式模型协议
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -76,8 +76,9 @@ agent-runtime
 - Responses reasoning 与显式开启的 Chat `reasoning_content` 作为 Provider State 有序持久化和回放；
 - API Key 不进入日志、Transcript 或异常摘要。
 
-当前模型网关是同步协议基线，尚未实现流式文本或 Tool Arguments 增量事件；
-`model-fake` 只用于测试，不会在生产控制面中充当无配置回退。
+阶段 4.2 在同步协议基线之上增加了 Responses 与 Chat Completions 的真实流式入口；
+同步网关仍通过同一类型化事件契约进入 Runtime。`model-fake` 只用于测试，不会在生产
+控制面中充当无配置回退。
 
 详细范围和验收标准见 [阶段三验收文档](docs/PHASE-3-ACCEPTANCE.md)。
 
@@ -98,6 +99,25 @@ agent-runtime
 
 详细范围和测试矩阵见 [阶段四验收文档](docs/PHASE-4-ACCEPTANCE.md) 与 [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)。
 
+## 阶段 4.2 能力
+
+阶段 4.2 把模型调用从“等待完整对象返回”调整为 Runtime 主动拉取的类型化事件流：
+
+- `ModelTextDelta` 与 `ModelToolArgumentsDelta` 只用于实时观察，不写入 Transcript；
+- Responses `output_item.done` 映射为权威 `ModelOutputItemCompleted`；
+- Responses `response.completed/failed/incomplete` 映射为一次 sampling 的明确终态；
+- Chat Completions 没有 item-done 边界，必须读到 `finish_reason` 并完整结束物理流后再合成完成项；
+- 物理 EOF 不能替代协议终态，异常断流按可重试传输失败处理；
+- 取消信号会主动关闭 SDK 流，避免阻塞读取只能等待网络超时；
+- 观察器异常被安全隔离，不能触发重复模型请求；
+- 非正常 sampling 只保留完成文本与 Provider State，不派发该响应中的工具调用。
+
+Codex 在 Responses `OutputItemDone` 后即可记录输出并启动工具 Future。Infinity 当前为保持
+Chat 兼容协议、MySQL 事务和跨进程恢复语义一致，会先拉取到 sampling 终态，再原子写入
+同一响应的完成项并派发工具。这是明确的 **Infinity 工程适配**，不是 Codex 原生实现。
+
+详细语义与差异见 [S4.2 Codex 流式语义映射](docs/S4-2-CODEX-STREAMING-MAPPING.md)。
+
 ## Runtime 主流程
 
 ```text
@@ -114,7 +134,9 @@ SessionSubmissionLoop
                          ↓
                 RegularSessionTask
                          ↓
-        StepContextSnapshot → 持久化 WorldState → Model Sampling
+        StepContextSnapshot → 持久化 WorldState → ModelInvocationRuntime
+                         ↓
+       Typed Model Stream → 完成项/终态裁决 → ModelStep
                          ↓
                     ToolCallRuntime
        PLANNED → RUNNING → Terminal / UNKNOWN
@@ -170,6 +192,9 @@ docker compose up -d mysql
 - [S4.1 工程构建与验收门禁](docs/S4-1-BUILD-ACCEPTANCE.md)
 - [S4.1 Codex 参考语义与 Infinity 映射](docs/S4-1-CODEX-SEMANTICS-MAPPING.md)
 - [S4.1 验收交接记录](docs/S4-1-VERIFICATION-RESULT.md)
+- [S4.2 Codex 流式语义映射](docs/S4-2-CODEX-STREAMING-MAPPING.md)
+- [S4.2 验收标准与测试矩阵](docs/S4-2-ACCEPTANCE.md)
+- [S4.2 验收交接记录](docs/S4-2-VERIFICATION-RESULT.md)
 - [阶段四验收标准](docs/PHASE-4-ACCEPTANCE.md)
 - [阶段四变更记录](docs/CHANGELOG-S4.md)
 - [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)

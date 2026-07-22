@@ -23,6 +23,11 @@ import dev.infinityagent.model.output.ModelToolCallOutput;
 import dev.infinityagent.model.protocol.ModelProtocol;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.request.ModelToolDefinition;
+import dev.infinityagent.model.stream.ModelOutputItemCompleted;
+import dev.infinityagent.model.stream.ModelResponseCompleted;
+import dev.infinityagent.model.stream.ModelResponseEvent;
+import dev.infinityagent.model.stream.ModelResponseStream;
+import dev.infinityagent.model.stream.ModelTextDelta;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -154,7 +159,8 @@ class OpenAiGatewayWireTest {
                 dev.infinityagent.model.openai.config.ChatTokenLimitField.MAX_TOKENS,
                 false,
                 false,
-                true
+                true,
+                false
         );
         OpenAiChatCompletionsModelGateway gateway = new OpenAiChatCompletionsModelGateway(
                 provider("chat-test", ModelProtocol.OPENAI_CHAT_COMPLETIONS),
@@ -213,6 +219,7 @@ class OpenAiGatewayWireTest {
         ChatWireProfile profile = new ChatWireProfile(
                 dev.infinityagent.model.openai.config.ChatInstructionRole.DEVELOPER,
                 dev.infinityagent.model.openai.config.ChatTokenLimitField.MAX_TOKENS,
+                false,
                 false,
                 false,
                 false
@@ -331,6 +338,64 @@ class OpenAiGatewayWireTest {
     }
 
     /**
+     * 验证 Chat SSE 通过正式异步 SDK 进入 pull Runtime，并保留文本与 Usage 终态。
+     */
+    @Test
+    void chat流式文本与Usage归一为类型化事件() throws Exception {
+        responses.add(chatStreamingFinal());
+        ModelInfo modelInfo = chatModelInfo();
+        ChatWireProfile profile = new ChatWireProfile(
+                dev.infinityagent.model.openai.config.ChatInstructionRole.SYSTEM,
+                dev.infinityagent.model.openai.config.ChatTokenLimitField.MAX_TOKENS,
+                false,
+                false,
+                false,
+                true
+        );
+        OpenAiChatCompletionsModelGateway gateway = new OpenAiChatCompletionsModelGateway(
+                streamingProvider("chat-test", ModelProtocol.OPENAI_CHAT_COMPLETIONS),
+                profile,
+                clientFactory,
+                new OpenAiJsonCodec(jsonMapper)
+        );
+        List<ModelResponseEvent> events = new ArrayList<>();
+
+        try (ModelResponseStream stream = gateway.openStream(
+                request(modelInfo, List.of(new UserModelMessage("检查仓库"))),
+                CancellationSignal.NONE
+        )) {
+            while (true) {
+                var event = stream.next(CancellationSignal.NONE);
+                if (event.isEmpty()) {
+                    break;
+                }
+                events.add(event.orElseThrow());
+            }
+        }
+
+        assertEquals(
+                List.of("完", "成"),
+                events.stream()
+                        .filter(ModelTextDelta.class::isInstance)
+                        .map(ModelTextDelta.class::cast)
+                        .map(ModelTextDelta::delta)
+                        .toList()
+        );
+        assertTrue(events.stream().anyMatch(ModelOutputItemCompleted.class::isInstance));
+        ModelResponseCompleted terminal = events.stream()
+                .filter(ModelResponseCompleted.class::isInstance)
+                .map(ModelResponseCompleted.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertEquals(3, terminal.usage().inputTokens());
+        assertEquals(2, terminal.usage().outputTokens());
+
+        JsonNode wireRequest = jsonMapper.readTree(requests.getFirst());
+        assertTrue(wireRequest.get("stream").booleanValue());
+        assertTrue(wireRequest.get("stream_options").get("include_usage").booleanValue());
+    }
+
+    /**
      * 创建开启基础工具能力的 Chat 模型信息。
      */
     private static ModelInfo chatModelInfo() {
@@ -370,6 +435,18 @@ class OpenAiGatewayWireTest {
         );
     }
 
+    /** 创建启用流式端点的本地供应商配置。 */
+    private OpenAiProviderConfig streamingProvider(String providerId, ModelProtocol protocol) {
+        return new OpenAiProviderConfig(
+                providerId,
+                protocol,
+                "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                "test-token-not-a-secret",
+                Duration.ofSeconds(5),
+                true
+        );
+    }
+
     /**
      * 创建带一个只读工具定义的模型请求。
      */
@@ -393,8 +470,12 @@ class OpenAiGatewayWireTest {
         requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
         String response = responses.remove();
         byte[] body = response.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().add("Content-Type", "application/json");
-        exchange.sendResponseHeaders(200, body.length);
+        boolean streaming = response.startsWith("data:");
+        exchange.getResponseHeaders().add(
+                "Content-Type",
+                streaming ? "text/event-stream" : "application/json"
+        );
+        exchange.sendResponseHeaders(200, streaming ? 0 : body.length);
         exchange.getResponseBody().write(body);
         exchange.close();
     }
@@ -446,6 +527,22 @@ class OpenAiGatewayWireTest {
         return """
                 {"id":"chat-2","object":"chat.completion","created":2,"model":"chat-model","choices":[
                   {"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"完成"}}]}
+                """;
+    }
+
+    /** 返回带文本增量和最终 Usage-only Chunk 的 Chat SSE。 */
+    private static String chatStreamingFinal() {
+        return """
+                data: {"id":"chat-stream","object":"chat.completion.chunk","created":1,"model":"chat-model","choices":[{"index":0,"delta":{"role":"assistant","content":"完"},"finish_reason":null}]}
+
+                data: {"id":"chat-stream","object":"chat.completion.chunk","created":1,"model":"chat-model","choices":[{"index":0,"delta":{"content":"成"},"finish_reason":null}]}
+
+                data: {"id":"chat-stream","object":"chat.completion.chunk","created":1,"model":"chat-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: {"id":"chat-stream","object":"chat.completion.chunk","created":1,"model":"chat-model","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+
+                data: [DONE]
+
                 """;
     }
 

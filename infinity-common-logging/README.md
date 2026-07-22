@@ -65,6 +65,14 @@ LOGGER.info(
 
 业务模块不得直接使用 `LoggerFactory`、`System.out`、`System.err` 或 `printStackTrace()`。
 
+模型流式观察失败使用 `infinity.agent.model.stream_observer_failed`。该事件只允许包含
+Thread/Turn/Task/Step 关联标识、流事件类型、模型重试 attempt 和异常类型；禁止记录文本 delta、
+工具参数 delta、Provider State 或异常消息。观察器属于 UI/诊断旁路，它的异常必须被 Runtime
+隔离，不能触发模型重试，也不能改变采样或任务终态。
+
+底层 SDK 流关闭失败使用 `infinity.agent.model.stream_close_failed`。该事件只允许记录关联标识、
+协议名和异常类型；资源回收异常不能反向覆盖已经形成的 sampling 终态，也不得展开供应商响应。
+
 ## 7. 构建与测试
 
 模块使用 JUnit 和测试作用域的 Logback 验证以下行为：

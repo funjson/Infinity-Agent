@@ -64,9 +64,34 @@ class OpenAiProviderConfigTest {
                 "rotated-secret",
                 Duration.ofSeconds(30)
         );
+        OpenAiProviderConfig changedStreaming = new OpenAiProviderConfig(
+                "openai",
+                ModelProtocol.OPENAI_RESPONSES,
+                "https://first.example/v1/",
+                "first-secret",
+                Duration.ofSeconds(30),
+                true
+        );
 
         assertNotEquals(first.routeFingerprint(), changedEndpoint.routeFingerprint());
+        assertNotEquals(first.routeFingerprint(), changedStreaming.routeFingerprint());
         assertTrue(first.routeFingerprint().equals(changedCredentialOnly.routeFingerprint()));
         assertFalse(first.routeFingerprint().contains("first-secret"));
+    }
+
+    /** 验证 Chat 流式 Usage 扩展开关属于需要冻结的线协议语义。 */
+    @Test
+    void chatUsage扩展变化会改变WireProfile指纹() {
+        ChatWireProfile compatible = ChatWireProfile.compatibleDefault();
+        ChatWireProfile withUsage = new ChatWireProfile(
+                compatible.instructionRole(),
+                compatible.tokenLimitField(),
+                compatible.parallelToolCallsParameter(),
+                compatible.strictToolSchemaParameter(),
+                compatible.reasoningContentReplay(),
+                true
+        );
+
+        assertNotEquals(compatible.fingerprintSource(), withUsage.fingerprintSource());
     }
 }

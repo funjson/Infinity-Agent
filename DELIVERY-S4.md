@@ -1,6 +1,9 @@
 # Infinity Agent 阶段四交付清单
 
 > 本文件记录阶段四原始交付范围。原“离线确定性验收”数字不等同于真实 Maven、MySQL 或并发故障验收；当前工程门禁以 `docs/S4-1-BUILD-ACCEPTANCE.md` 为准。
+>
+> S4.2 在该只读执行域之上增强模型传输与 Runtime 消费语义，不改变阶段四的工具权限边界。
+> 详细范围见 `docs/S4-2-CODEX-STREAMING-MAPPING.md` 与 `docs/S4-2-ACCEPTANCE.md`。
 
 ## 1. 版本
 
@@ -45,6 +48,13 @@ tools-repository/
 - 网络访问。
 
 这些副作用能力必须在后续阶段经过 Policy、Approval 和 Sandbox 才能加入。
+
+## 4.1 S4.2 协议增强
+
+S4.2 新增 Responses/Chat 的真实流式模型入口、类型化完成项与终态、异步 SDK 取消游标、
+异常终态工具隔离和输出全局顺序保持。模型 delta 当前只进入 Runtime 内部观察器，控制面
+尚未把它作为可恢复 SSE 协议提供给 HTTP 客户端；客户端断线续传仍属于后续 Rollout/Outbox
+阶段。本轮按用户要求未运行完整 Maven 测试，验收状态以实际执行结果为准。
 
 ## 5. 验收命令
 

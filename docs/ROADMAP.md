@@ -25,7 +25,7 @@
 - Flyway V1 可创建基础表；
 - Runtime 不依赖 Spring 或厂商 SDK。
 
-## 阶段 2：Agent Runtime 与 Harness（已完成）
+## 阶段 2：Agent Runtime 与 Harness（实现基线已形成）
 
 ### Codex 对齐目标
 
@@ -51,10 +51,10 @@ Rollout/Recovery 基础
 - 幂等恢复与非幂等对账；
 - 结构化日志和源码门禁。
 
-### 验收标准
+### 验收目标
 
-- `./scripts/verify-phase2.sh` 通过；
-- Runtime JUnit 与 30 个 Harness 场景全部通过，其中包含 `MAX_OUTPUT/FAILED` 非正常模型响应的原子失败收口；
+- `./scripts/verify-phase2.sh` 应通过；
+- Runtime JUnit 与 30 个 Harness 场景覆盖目标包含 `MAX_OUTPUT/FAILED` 非正常模型响应的原子失败收口；
 - 并行 Tool 重叠但结果有序；
 - 强制中断只有一个持久化终态；
 - 晚到 Tool 成功不能覆盖 `UNKNOWN`；
@@ -92,13 +92,12 @@ Provider Metadata
 - 可重试模型错误按退避策略执行；
 - 不支持 `/responses` 的服务不会被错误路由。
 
-### 当前明确边界
+### 阶段三交付时的明确边界
 
-阶段三已经完成同步双协议与供应商状态回放，但尚未实现 Responses/Chat 的流式文本和
-Tool Arguments 增量重组。该能力只能在后续协议增强阶段基于两种真实线协议分别实现，
-不能通过普通文本回调或测试桩冒充为已完成。
+阶段三完成同步双协议与供应商状态回放时，尚未实现 Responses/Chat 的流式文本和
+Tool Arguments 增量重组；该历史边界由阶段 4.2 扩展，不能反向描述成阶段三已完成。
 
-## 阶段 4：Context Harness 与只读代码仓库（当前交付）
+## 阶段 4：Context Harness 与只读代码仓库（首个执行域基线）
 
 ### Codex 对齐目标
 
@@ -130,7 +129,7 @@ Input Queue Safe Point
 - Context Snapshot 可重放；
 - Workspace 变化产生可解释的 Context Diff。
 
-## 阶段 4.2：真实流式模型协议（下一阶段）
+## 阶段 4.2：真实流式模型协议（当前工作分支，代码完成待验收）
 
 ### Codex 对齐目标
 
@@ -146,10 +145,19 @@ Final Response Assembly
 
 - Responses API 流式文本与 Function Call Arguments 事件；
 - Chat Completions 流式文本、Tool Call 索引与 Arguments 增量；
-- Provider 无关的流式观察事件；
-- 流事件只用于观察，完整响应才形成持久化事实；
+- Provider 无关的瞬时观察事件、权威完成项和 sampling 终态；
+- delta 只用于观察；完成项是权威内存事实；Infinity 当前在明确终态后原子持久化整个输出批次；
 - 取消、异常结束、截断与最终响应组装；
 - 本机回环 HTTP 线协议契约测试。
+
+### Codex 语义与 Infinity 适配
+
+Codex 在 Responses `OutputItemDone` 到达时记录完整输出项并可启动工具 Future，随后以
+`response.completed` 结束 sampling，再等待已经启动的工具并判断是否继续下一次 sampling。
+Infinity 的拉取式 SPI 保留了完成项与终态边界，但为了让 Responses、Chat 兼容协议与
+MySQL 崩溃恢复使用同一提交规则，目前缓存完成项直到 sampling 终态，再原子写入
+`ModelOutputBatch` 并派发工具。这是 **Infinity 工程适配**，后续如调整为提前派发，必须
+先补齐逐 Item 持久化、终态失败补偿和跨进程恢复不变量。
 
 ### 验收标准
 
@@ -159,6 +167,8 @@ Final Response Assembly
 - 取消后不再发布业务增量，最终状态可由 Runtime 收口；
 - 流异常不会产生可执行的半截 Tool Call；
 - 同步与流式调用归一为相同的 `ModelStep` 语义。
+
+本阶段详细映射与用例见 `S4-2-CODEX-STREAMING-MAPPING.md` 和 `S4-2-ACCEPTANCE.md`。
 
 ## 阶段 5：受控修改与 Docker Execution Harness
 

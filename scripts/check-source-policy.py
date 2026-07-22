@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Infinity Agent S4.1 源码与工程文档规范门禁。"""
+"""Infinity Agent 源码与工程文档规范门禁。"""
 
 from __future__ import annotations
 
@@ -411,9 +411,9 @@ def main() -> int:
     if ERRORS:
         for issue in ERRORS:
             print(f"ERROR {issue}", file=sys.stderr)
-        print(f"S4.1 SOURCE POLICY FAILED：{len(ERRORS)} 个问题", file=sys.stderr)
+        print(f"INFINITY SOURCE POLICY FAILED：{len(ERRORS)} 个问题", file=sys.stderr)
         return 1
-    print("S4.1 SOURCE POLICY PASSED")
+    print("INFINITY SOURCE POLICY PASSED")
     return 0
 
 
