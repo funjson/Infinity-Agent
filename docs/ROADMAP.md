@@ -8,6 +8,8 @@
 4. 模型 Tool Call 必须经过 Harness、Policy、执行边界和持久化账本。
 5. 所有代码执行最终进入独立 Sandbox Worker。
 6. 先证明确定性 Runtime 语义，再引入真实模型的不确定性。
+7. Infinity Agent 的目标是通用 Agent Runtime；软件工程和代码仓库是第一个执行域，不是架构边界。
+8. 公开资料不能证明的 Codex 行为必须标记为未知；Java、MySQL 和跨进程差异必须标记为 **Infinity 工程适配**。
 
 ## 阶段 1：工程基线与确定性闭环
 
@@ -128,6 +130,36 @@ Input Queue Safe Point
 - Context Snapshot 可重放；
 - Workspace 变化产生可解释的 Context Diff。
 
+## 阶段 4.2：真实流式模型协议（下一阶段）
+
+### Codex 对齐目标
+
+```text
+Model Streaming
+Typed Response Events
+Incremental Tool Arguments
+Cancellation
+Final Response Assembly
+```
+
+### 范围
+
+- Responses API 流式文本与 Function Call Arguments 事件；
+- Chat Completions 流式文本、Tool Call 索引与 Arguments 增量；
+- Provider 无关的流式观察事件；
+- 流事件只用于观察，完整响应才形成持久化事实；
+- 取消、异常结束、截断与最终响应组装；
+- 本机回环 HTTP 线协议契约测试。
+
+### 验收标准
+
+- 两种协议的文本增量和工具参数增量均可正确重组；
+- 并行 Tool Call 的增量不会串到其他 Call；
+- 流式观察事件不重复追加 Transcript；
+- 取消后不再发布业务增量，最终状态可由 Runtime 收口；
+- 流异常不会产生可执行的半截 Tool Call；
+- 同步与流式调用归一为相同的 `ModelStep` 语义。
+
 ## 阶段 5：受控修改与 Docker Execution Harness
 
 ### Codex 对齐目标
@@ -161,14 +193,13 @@ Turn Diff Tracker
 - 中断后不残留进程；
 - 最终 Turn Diff 与实际工作区一致。
 
-## 阶段 6：完整持久化、Compaction 与恢复
+## 阶段 6：Rollout、Replay 与崩溃恢复
 
 ### Codex 对齐目标
 
 ```text
 Rollout Append Log
 Replay Reconstruction
-Context Compaction
 Rollback
 SSE Event Resume
 ```
@@ -176,8 +207,8 @@ SSE Event Resume
 ### 范围
 
 - 追加式 Rollout/Event Store；
-- Context Snapshot 与 Replacement History；
-- Token Budget 和 Compaction Window；
+- Replay Reconstruction；
+- Context Snapshot 历史；
 - Thread Rollback；
 - Outbox；
 - Artifact Storage；
@@ -189,10 +220,126 @@ SSE Event Resume
 - 任意关键状态点强杀后可恢复；
 - 非幂等工具不重复执行；
 - Replay 重建的模型历史确定一致；
-- Compaction 后仍保留关键约束；
 - SSE 重连不丢失终态事件。
 
-## 阶段 7：Git Worktree、交付与多 Agent
+## 阶段 7：Goal、Plan 与任务纠偏
+
+### Codex 对齐目标
+
+```text
+Plan Item
+Turn/Task Instructions
+Steer
+Progress Update
+Completion Decision
+```
+
+### 范围
+
+- 持久化 Goal、约束、用户确认事实和 Goal Revision；
+- Plan Item、进度和未完成事项；
+- Steer 引起的目标修订与计划失效；
+- 每个安全点进行 Goal Checkpoint；
+- 完成前根据当前 Goal、约束和验证事实作出终止裁决；
+- 长任务漂移检测和可解释的纠偏事件。
+
+其中，结构化 Goal、Definition of Done 和跨 JVM 持久化裁决属于 **Infinity 工程适配**；它们参考 Codex 的计划、Steer、上下文延续和完成判断语义，不描述为 Codex 已公开的同名组件。
+
+### 验收标准
+
+- Goal 修改、暂停、恢复和完成裁决可重放；
+- Steer 后旧计划不会继续作为当前事实执行；
+- 恢复后可以重建当前 Goal、约束和未完成 Plan；
+- 缺少必要用户输入时进入显式等待状态，不伪装完成；
+- 工具成功不等于任务完成，必须单独通过完成条件裁决。
+
+## 阶段 8：Context Compaction
+
+### Codex 对齐目标
+
+```text
+Local/Remote Compaction
+Compaction Prompt
+Replacement History
+Token Budget
+```
+
+### 范围
+
+- Token Budget 与触发阈值；
+- 本地和远端压缩适配；
+- 结构化保留 Goal、约束、决策、验证事实和未完成事项；
+- 压缩前后 Replacement History；
+- 压缩失败、重试和回退；
+- 压缩后的模型上下文重建。
+
+### 验收标准
+
+- Compaction 后仍保留关键约束、失败尝试和未完成计划；
+- 工具调用与结果配对不被破坏；
+- 压缩前后的目标完成判断一致；
+- 压缩失败不会损坏原始 Rollout；
+- 长任务可以跨多次压缩继续执行。
+
+## 阶段 9：长期记忆
+
+### Codex 对齐目标
+
+```text
+Memory Extraction
+Global Consolidation
+Memory Summary
+Read Path
+Staleness Verification
+```
+
+### 范围
+
+- 从已完成 Rollout 提取可复用记忆候选；
+- 串行全局整合和去重；
+- 记忆摘要、详细记忆和来源引用；
+- 按任务相关性渐进读取；
+- 过期、冲突和错误记忆的验证与淘汰；
+- 与显式用户输入、项目指令和实时工具结果的优先级边界。
+
+### 验收标准
+
+- 不把单次失败输出直接提升为长期事实；
+- 记忆写入和整合可恢复且不会重复应用；
+- 任务无相关记忆时不污染上下文；
+- 使用记忆时可以追溯来源并重新验证易变事实；
+- 用户当前指令始终高于历史记忆。
+
+## 阶段 10：Tool、Skill、MCP 与上下文扩展
+
+### Codex 对齐目标
+
+```text
+Tool Registry
+Progressive Skill Loading
+MCP Tools
+Web Search
+Context Sources
+```
+
+### 范围
+
+- 大规模工具目录、命名空间和能力过滤；
+- Skill 元数据发现与渐进加载；
+- MCP Client 与工具适配；
+- Web Search、RAG 和知识源作为受控 Context Source；
+- 工具选择失败的模型可见反馈；
+- 工具、Skill 和外部上下文统一经过 Policy、预算与审计边界。
+
+### 验收标准
+
+- 模型只看到当前任务有资格使用的工具和 Skill；
+- Skill 未被选择时不加载正文；
+- MCP、RAG 和 Web 结果不能提升系统权限；
+- 工具不可用、参数错误和协议失败能反馈给模型继续修正；
+- 大规模目录下工具选择具备固定评测集。
+
+## 阶段 11：Git Worktree、交付与多 Agent
 
 ### Codex 对齐目标
 
@@ -223,7 +370,7 @@ Commit/PR Delivery
 - Push/PR 经权限策略；
 - 失败子任务可独立恢复或取消。
 
-## 阶段 8：生产硬化
+## 阶段 12：生产硬化
 
 ### 范围
 

@@ -77,6 +77,11 @@ codex-rs/app-server/tests/suite/v2/turn_interrupt.rs
 Infinity 因而只允许 `submitTurn → SessionSubmissionLoop` 这条公开输入路径，不提供直接写
 Steer Inbox 的旁路 API；这是对 Codex Session Submission 顺序边界的 Java 表达。
 
+Java 队列中的 `CompletableFuture` 只承载 Submission 决策回执。`processSubmit` 是唯一正常
+完成点，内部 START、STEER 和冲突补偿方法返回普通 `SubmissionReceipt`；Task 真正执行完成
+由 Scheduler 的 `TaskHandle` 表达。两类 Future 不混用，避免把“已接收输入”误认为
+“Turn 已经执行完成”。
+
 控制面对外只提供异步 `POST /threads/{threadId}/turns` 并返回 202 回执，不提供等待本地
 Future 的 `/turns:run`。Codex app-server 的 Turn 启动与后续 Item 通知也是分离的；Infinity 的
 HTTP 路径与状态码是 Java 控制面表达，不声称是一比一翻译。
@@ -85,6 +90,11 @@ Start 与 Steer 在进入 Submission Loop 前共用 `RunTurnCommand`：超过 `1
 code point 使用 Codex 公开的 `input_too_large` 及 `max_chars/actual_chars`；缺失或空白输入使用
 Infinity 工程适配码 `input_required`。拒绝发生在 Turn/Task/Transcript/Inbox/Item mutation 前，
 错误和日志只携带字符数量，不携带正文。
+
+控制面 Facade 不再提前查询 Thread。`AgentRuntime.submitTurn` 负责 Runtime 命令边界的存在性
+校验；新 START 随后仍由 Store 在 Active Turn 事务中锁定并裁决 Thread 状态。前者负责稳定
+命令错误，后者负责并发一致性，两者不是同一层的重复校验。HTTP 仅把 Runtime 的
+`AgentThreadNotFoundException` 映射为 404。
 
 Codex 的 fresh turn input 还有两个必须保留的顺序：先把当前 World State 写入历史，再记录
 fresh input；并且 fresh input 至少完成一次 sampling 后，才允许领取 pending input。
@@ -308,6 +318,13 @@ S4.1 只修复现有阶段的正确性，不新增下列能力：
 - 自动 PR、云调度或定时任务；
 - OpenAI 托管工具；
 - 未经官方源码或协议验证的“智能上下文算法”。
+
+Durable Goal、Plan、Definition of Done 与 Goal Checkpoint 也不属于 S4.1。后续阶段已经按
+职责拆分：阶段 6 只建设 Rollout、Replay 与崩溃恢复；阶段 7 建设 Goal、Plan、Steer 后的
+目标修订和完成裁决；阶段 8 再建设 Context Compaction。目标及约束必须是可持久化、可修订
+和可重放的事实，压缩后仍可恢复；不得用一个自行推断用户意图的“语义漂移检测器”替代
+Codex 已公开的 Plan、同会话 Steer、上下文延续和完成判断语义。结构化 Goal 与
+Definition of Done 属于 Infinity 工程适配，不能描述成 Codex 已公开的同名组件。
 
 当后续阶段实现这些能力时，必须先补充 Codex 参考路径、可验证语义、Infinity Java 表达和有意差异，
 再进入代码开发。

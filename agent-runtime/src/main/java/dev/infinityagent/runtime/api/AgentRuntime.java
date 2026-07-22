@@ -3,6 +3,7 @@ package dev.infinityagent.runtime.api;
 import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
 import dev.infinityagent.runtime.event.EventPayloads;
+import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.runtime.recovery.TaskRecoveryCoordinator;
 import dev.infinityagent.runtime.model.TurnModelSnapshotResolver;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
@@ -251,18 +252,9 @@ public final class AgentRuntime implements AutoCloseable {
      */
     private AgentThread requireThread(UUID threadId) {
         return stateStore.findThread(threadId)
-                .orElseThrow(() -> new IllegalArgumentException("Unknown thread: " + threadId));
+                .orElseThrow(() -> new AgentThreadNotFoundException(threadId));
     }
 
-    /**
-     * 为影响 Agent Loop 语义的模型和预算配置生成稳定指纹。
-     *
-     * <p>恢复任务时可以用该指纹识别配置漂移，防止在不同预算或模型下无提示续跑。</p>
-     *
-     * @param modelInfo 当前 Turn 冻结使用的模型协议与能力信息
-     * @param workspaceRef 工作区引用
-     * @return SHA-256 配置指纹
-     */
     /**
      * 拒绝在 Runtime 关闭后继续接受新操作。
      */

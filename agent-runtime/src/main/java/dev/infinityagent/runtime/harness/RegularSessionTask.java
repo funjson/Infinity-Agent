@@ -230,142 +230,41 @@ public final class RegularSessionTask implements SessionTask {
             try {
                 previousWorldState = step.worldState();
 
-                // 每次模型请求都从持久化 Transcript 重建，而不是依赖进程内消息列表。
-                // 这样进程重启后可以得到与崩溃前一致的模型输入语义。
-                List<TranscriptEntry> transcript = store.listThreadTranscript(task.threadId());
-                ModelRequest request = new ModelRequest(
-                        task.threadId(),
-                        task.turnId(),
-                        task.id(),
-                        step.stepId(),
+                ModelStep modelStep = sampleModel(
+                        context,
+                        turnContext,
+                        task,
+                        step,
                         stepNumber,
-                        task.attempt(),
-                        1,
-                        step.fingerprint(),
-                        task.modelRef(),
-                        turnContext.modelInfo(),
-                        turnContext.modelInfo().baseInstructions(),
-                        TranscriptMapper.toModelMessages(transcript),
-                        step.toolCatalog().modelDefinitions(),
-                        task.maxOutputTokens()
+                        cancellationSignal
                 );
-                ModelStep modelStep = context.modelRuntime().invoke(request, cancellationSignal);
                 // 一次完整 sampling response 返回后，下一轮才可以吸收 pending Steer。
                 canDrainPendingInput = true;
-                List<ModelToolCallOutput> toolCalls = new ArrayList<>();
-                List<TranscriptWrite> outputTranscripts = new ArrayList<>();
-                List<ItemWrite> outputItems = new ArrayList<>();
-                StringBuilder responseText = new StringBuilder();
-                int textOutputCount = 0;
-                int providerStateOutputCount = 0;
-
-                for (ModelOutput output : modelStep.outputs()) {
-                    if (output instanceof ModelTextOutput text) {
-                        textOutputCount++;
-                        responseText.append(text.text());
-                        Instant outputAt = context.clock().instant();
-                        outputTranscripts.add(new TranscriptWrite(
-                                UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TEXT,
-                                null, null, null, text.text(), outputAt
-                        ));
-                        outputItems.add(new ItemWrite(
-                                UUID.randomUUID(), AgentItemType.MODEL_TEXT,
-                                EventPayloads.text("text", text.text()), outputAt
-                        ));
-                    } else if (output instanceof ModelToolCallOutput toolCall) {
-                        // 工具调用只有在完整响应明确以 TOOL_CALLS 结束后才会写入 Transcript。
-                        // MAX_OUTPUT/FAILED 可能携带不完整参数；提前落盘会让后续模型历史出现
-                        // 缺少 Tool Result 的悬空调用，因此这里只暂存 Provider 无关对象。
-                        toolCalls.add(toolCall);
-                    } else if (output instanceof ModelProviderStateOutput providerState) {
-                        providerStateOutputCount++;
-                        Instant outputAt = context.clock().instant();
-                        outputTranscripts.add(new TranscriptWrite(
-                                UUID.randomUUID(),
-                                TranscriptEntryType.PROVIDER_STATE,
-                                null,
-                                null,
-                                null,
-                                new ProviderStateRef(
-                                        providerState.providerId(),
-                                        providerState.protocol().name(),
-                                        providerState.stateType(),
-                                        providerState.replayable()
-                                ),
-                                providerState.rawPayload(),
-                                outputAt
-                        ));
-                    }
-                }
-
-                if (modelStep.stopReason() == ModelStopReason.MAX_OUTPUT
-                        || modelStep.stopReason() == ModelStopReason.FAILED) {
-                    Instant failedAt = context.clock().instant();
-                    // Codex 仅把完整 output item 作为已完成事实，并要求 response.completed
-                    // 才形成正常采样终点。Infinity 的同步协议先把安全完成项封装进失败裁决，
-                    // 再由 Harness 将输出、FAILED Step 和任务聚合交给 Store 一次提交。
-                    ModelResponseTerminatedException terminated =
-                            new ModelResponseTerminatedException(
-                                    modelStep.stopReason(),
-                                    step.stepId(),
-                                    outputTranscripts,
-                                    outputItems,
-                                    failedAt
-                            );
-                    LOGGER.warn(
-                            "infinity.agent.model.response_terminated",
-                            AgentLogContext.task(task.threadId(), task.turnId(), task.id())
-                                    .withStep(step.stepId()),
-                            "step=" + stepNumber
-                                    + " attempt=" + task.attempt()
-                                    + " errorCode=" + terminated.errorCode()
-                                    + " textItems=" + textOutputCount
-                                    + " providerStateItems=" + providerStateOutputCount
-                                    + " ignoredToolCalls=" + toolCalls.size()
-                    );
-                    // 停止原因是供应商已返回的终态，而不是可重试传输异常；抛给 Harness
-                    // 只为统一收口 Task/Turn/Thread，不能回到 ModelInvocationRuntime 重试。
-                    throw terminated;
-                }
+                CollectedModelOutput collected = collectModelOutput(context, modelStep);
+                rejectAbnormalModelResponse(
+                        context,
+                        task,
+                        step,
+                        stepNumber,
+                        modelStep,
+                        collected
+                );
 
                 if (modelStep.stopReason() == ModelStopReason.TOOL_CALLS) {
-                    if (toolCalls.isEmpty()) {
+                    if (collected.toolCalls().isEmpty()) {
                         throw new IllegalStateException("模型声明需要工具，但响应中没有工具调用");
                     }
-                    for (int callIndex = 0; callIndex < toolCalls.size(); callIndex++) {
-                        ModelToolCallOutput toolCall = toolCalls.get(callIndex);
-                        Instant outputAt = context.clock().instant();
-                        outputTranscripts.add(new TranscriptWrite(
-                                UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TOOL_CALL,
-                                toolCall.callId(), toolCall.toolName(), null,
-                                toolCall.argumentsJson(), outputAt
-                        ));
-                        outputItems.add(new ItemWrite(
-                                UUID.randomUUID(), AgentItemType.TOOL_CALL,
-                                EventPayloads.toolCall(
-                                        toolCall.callId(), toolCall.toolName(),
-                                        Hashing.sha256(toolCall.argumentsJson()), callIndex
-                                ),
-                                outputAt
-                        ));
-                    }
-                    // 模型一次响应可能包含多个工具调用。先完整持久化调用清单，再把步骤
-                    // 切到 TOOLS_RUNNING，确保恢复器能够重建原始调用顺序和缺失结果。
-                    Instant batchCompletedAt = context.clock().instant();
-                    boolean batchPersisted = store.persistModelOutputBatch(new ModelOutputBatch(
-                            task.id(), step.stepId(), task.attempt(), StepStatus.MODEL_RUNNING,
-                            StepStatus.TOOLS_RUNNING, outputTranscripts, outputItems,
-                            batchCompletedAt
-                    ));
-                    if (!batchPersisted) {
-                        throw new IllegalStateException("模型输出批次失去 task attempt 写入权");
-                    }
-                    persistedStep = withStepStatus(
-                            persistedStep, StepStatus.TOOLS_RUNNING, batchCompletedAt
+                    persistedStep = persistToolCallBatch(
+                            store,
+                            context,
+                            task,
+                            step,
+                            persistedStep,
+                            collected
                     );
                     ToolBatchResult batch = context.toolRuntime().executeBatch(
                             step,
-                            toolCalls,
+                            collected.toolCalls(),
                             cancellationSignal
                     );
                     // 工具可以并行执行，但 Observation 必须按模型原始 call 顺序回填，
@@ -374,7 +273,7 @@ public final class RegularSessionTask implements SessionTask {
                             store,
                             turnContext,
                             step,
-                            toolCalls,
+                            collected.toolCalls(),
                             batch.orderedResults(),
                             context.clock().instant()
                     );
@@ -384,25 +283,22 @@ public final class RegularSessionTask implements SessionTask {
                 }
 
                 if (modelStep.stopReason() == ModelStopReason.FINAL) {
-                    if (!toolCalls.isEmpty()) {
+                    if (!collected.toolCalls().isEmpty()) {
                         throw new IllegalStateException("模型声明最终响应时仍包含工具调用");
                     }
                     Instant finalReadyAt = context.clock().instant();
-                    boolean batchPersisted = store.persistModelOutputBatch(new ModelOutputBatch(
-                            task.id(), step.stepId(), task.attempt(), StepStatus.MODEL_RUNNING,
-                            StepStatus.FINAL_READY, outputTranscripts, outputItems,
+                    persistedStep = persistFinalOutput(
+                            store,
+                            task,
+                            step,
+                            persistedStep,
+                            collected,
                             finalReadyAt
-                    ));
-                    if (!batchPersisted) {
-                        throw new IllegalStateException("最终模型输出失去 task attempt 写入权");
-                    }
-                    persistedStep = withStepStatus(
-                            persistedStep, StepStatus.FINAL_READY, finalReadyAt
                     );
                     // FINAL_READY 到 Step 完成、任务进度更新和聚合收口必须由 Harness
                     // 交给存储层在一个事务中裁决。这里不能先 completeStep，否则进程
                     // 在 Harness 收口前崩溃会留下无法判断是否还需处理 Steer 的中间事实。
-                    return new SessionTaskResult(step.stepId(), responseText.toString());
+                    return new SessionTaskResult(step.stepId(), collected.responseText());
                 }
 
                 throw new IllegalStateException(
@@ -435,6 +331,247 @@ public final class RegularSessionTask implements SessionTask {
             }
         }
         throw new MaximumStepsExceededException(task.maxSteps());
+    }
+
+    /**
+     * 从持久化 Transcript 构建本次采样请求并调用模型运行时。
+     *
+     * <p>该阶段对应 Codex Regular Task 的 sampling 边界。模型输入不能依赖 JVM 内消息
+     * 列表，否则进程恢复后无法重建与崩溃前相同的请求语义。</p>
+     *
+     * @param context 当前任务执行依赖
+     * @param turn 当前 Turn 固定上下文
+     * @param task 当前任务
+     * @param step 当前 Step 固定快照
+     * @param stepNumber 当前采样序号
+     * @param cancellationSignal 协作式取消信号
+     * @return Provider 无关的完整模型步骤
+     */
+    private static ModelStep sampleModel(
+            TaskExecutionContext context,
+            TurnContextSnapshot turn,
+            AgentTask task,
+            StepContextSnapshot step,
+            int stepNumber,
+            CancellationSignal cancellationSignal
+    ) {
+        List<TranscriptEntry> transcript = context.stateStore()
+                .listThreadTranscript(task.threadId());
+        ModelRequest request = new ModelRequest(
+                task.threadId(),
+                task.turnId(),
+                task.id(),
+                step.stepId(),
+                stepNumber,
+                task.attempt(),
+                1,
+                step.fingerprint(),
+                task.modelRef(),
+                turn.modelInfo(),
+                turn.modelInfo().baseInstructions(),
+                TranscriptMapper.toModelMessages(transcript),
+                step.toolCatalog().modelDefinitions(),
+                task.maxOutputTokens()
+        );
+        return context.modelRuntime().invoke(request, cancellationSignal);
+    }
+
+    /**
+     * 把一次模型响应整理成待持久化输出和待执行工具清单。
+     *
+     * <p>该阶段只分类完整 Provider 输出，不产生工具副作用。Tool Call 必须等停止原因
+     * 明确为 {@link ModelStopReason#TOOL_CALLS} 后，才能作为完整批次写入 Transcript。</p>
+     *
+     * @param context 当前任务执行依赖
+     * @param modelStep 完整模型响应
+     * @return 已分类输出；同类文本、Provider State 和 Tool Call 各自保持原始顺序
+     */
+    private static CollectedModelOutput collectModelOutput(
+            TaskExecutionContext context,
+            ModelStep modelStep
+    ) {
+        List<ModelToolCallOutput> toolCalls = new ArrayList<>();
+        List<TranscriptWrite> outputTranscripts = new ArrayList<>();
+        List<ItemWrite> outputItems = new ArrayList<>();
+        StringBuilder responseText = new StringBuilder();
+        int textOutputCount = 0;
+        int providerStateOutputCount = 0;
+
+        for (ModelOutput output : modelStep.outputs()) {
+            if (output instanceof ModelTextOutput text) {
+                textOutputCount++;
+                responseText.append(text.text());
+                Instant outputAt = context.clock().instant();
+                outputTranscripts.add(new TranscriptWrite(
+                        UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TEXT,
+                        null, null, null, text.text(), outputAt
+                ));
+                outputItems.add(new ItemWrite(
+                        UUID.randomUUID(), AgentItemType.MODEL_TEXT,
+                        EventPayloads.text("text", text.text()), outputAt
+                ));
+            } else if (output instanceof ModelToolCallOutput toolCall) {
+                // MAX_OUTPUT/FAILED 可能携带不完整参数，因此这里只暂存 Provider 无关
+                // 调用对象，不能提前形成缺少 Tool Result 的悬空 Transcript。
+                toolCalls.add(toolCall);
+            } else if (output instanceof ModelProviderStateOutput providerState) {
+                providerStateOutputCount++;
+                Instant outputAt = context.clock().instant();
+                outputTranscripts.add(new TranscriptWrite(
+                        UUID.randomUUID(),
+                        TranscriptEntryType.PROVIDER_STATE,
+                        null,
+                        null,
+                        null,
+                        new ProviderStateRef(
+                                providerState.providerId(),
+                                providerState.protocol().name(),
+                                providerState.stateType(),
+                                providerState.replayable()
+                        ),
+                        providerState.rawPayload(),
+                        outputAt
+                ));
+            }
+        }
+        return new CollectedModelOutput(
+                List.copyOf(toolCalls),
+                List.copyOf(outputTranscripts),
+                List.copyOf(outputItems),
+                responseText.toString(),
+                textOutputCount,
+                providerStateOutputCount
+        );
+    }
+
+    /**
+     * 拒绝 MAX_OUTPUT 或 FAILED 等非正常采样终点。
+     *
+     * <p>供应商已经给出停止事实，因此该路径不能回到模型传输重试。已完整形成的文本和
+     * Provider State 随异常交给 Harness 原子收口，未完成 Tool Call 被明确忽略。</p>
+     *
+     * @param context 当前任务执行依赖
+     * @param task 当前任务
+     * @param step 当前 Step 固定快照
+     * @param stepNumber 当前采样序号
+     * @param modelStep 完整模型响应
+     * @param collected 已分类模型输出
+     */
+    private static void rejectAbnormalModelResponse(
+            TaskExecutionContext context,
+            AgentTask task,
+            StepContextSnapshot step,
+            int stepNumber,
+            ModelStep modelStep,
+            CollectedModelOutput collected
+    ) {
+        if (modelStep.stopReason() != ModelStopReason.MAX_OUTPUT
+                && modelStep.stopReason() != ModelStopReason.FAILED) {
+            return;
+        }
+
+        Instant failedAt = context.clock().instant();
+        ModelResponseTerminatedException terminated = new ModelResponseTerminatedException(
+                modelStep.stopReason(),
+                step.stepId(),
+                collected.outputTranscripts(),
+                collected.outputItems(),
+                failedAt
+        );
+        LOGGER.warn(
+                "infinity.agent.model.response_terminated",
+                AgentLogContext.task(task.threadId(), task.turnId(), task.id())
+                        .withStep(step.stepId()),
+                "step=" + stepNumber
+                        + " attempt=" + task.attempt()
+                        + " errorCode=" + terminated.errorCode()
+                        + " textItems=" + collected.textOutputCount()
+                        + " providerStateItems=" + collected.providerStateOutputCount()
+                        + " ignoredToolCalls=" + collected.toolCalls().size()
+        );
+        throw terminated;
+    }
+
+    /**
+     * 原子持久化完整 Tool Call 批次，并把 Step 推进到工具执行阶段。
+     *
+     * @param store 状态存储
+     * @param context 当前任务执行依赖
+     * @param task 当前任务
+     * @param step 当前 Step 固定快照
+     * @param persistedStep 当前持久化 Step
+     * @param collected 已分类模型输出
+     * @return 状态为 TOOLS_RUNNING 的 Step 副本
+     */
+    private static AgentStep persistToolCallBatch(
+            AgentStateStore store,
+            TaskExecutionContext context,
+            AgentTask task,
+            StepContextSnapshot step,
+            AgentStep persistedStep,
+            CollectedModelOutput collected
+    ) {
+        List<TranscriptWrite> transcripts = new ArrayList<>(collected.outputTranscripts());
+        List<ItemWrite> items = new ArrayList<>(collected.outputItems());
+        for (int callIndex = 0; callIndex < collected.toolCalls().size(); callIndex++) {
+            ModelToolCallOutput toolCall = collected.toolCalls().get(callIndex);
+            Instant outputAt = context.clock().instant();
+            transcripts.add(new TranscriptWrite(
+                    UUID.randomUUID(), TranscriptEntryType.ASSISTANT_TOOL_CALL,
+                    toolCall.callId(), toolCall.toolName(), null,
+                    toolCall.argumentsJson(), outputAt
+            ));
+            items.add(new ItemWrite(
+                    UUID.randomUUID(), AgentItemType.TOOL_CALL,
+                    EventPayloads.toolCall(
+                            toolCall.callId(), toolCall.toolName(),
+                            Hashing.sha256(toolCall.argumentsJson()), callIndex
+                    ),
+                    outputAt
+            ));
+        }
+        // 一次响应的全部调用必须先形成持久化事实，随后工具才允许跨过派发边界。
+        Instant batchCompletedAt = context.clock().instant();
+        boolean batchPersisted = store.persistModelOutputBatch(new ModelOutputBatch(
+                task.id(), step.stepId(), task.attempt(), StepStatus.MODEL_RUNNING,
+                StepStatus.TOOLS_RUNNING, transcripts, items, batchCompletedAt
+        ));
+        if (!batchPersisted) {
+            throw new IllegalStateException("模型输出批次失去 task attempt 写入权");
+        }
+        return withStepStatus(persistedStep, StepStatus.TOOLS_RUNNING, batchCompletedAt);
+    }
+
+    /**
+     * 原子持久化最终模型输出，并把 Step 推进到等待 Harness 收口的 FINAL_READY。
+     *
+     * @param store 状态存储
+     * @param task 当前任务
+     * @param step 当前 Step 固定快照
+     * @param persistedStep 当前持久化 Step
+     * @param collected 已分类模型输出
+     * @param now 最终响应完成时间
+     * @return 状态为 FINAL_READY 的 Step 副本
+     */
+    private static AgentStep persistFinalOutput(
+            AgentStateStore store,
+            AgentTask task,
+            StepContextSnapshot step,
+            AgentStep persistedStep,
+            CollectedModelOutput collected,
+            Instant now
+    ) {
+        boolean batchPersisted = store.persistModelOutputBatch(new ModelOutputBatch(
+                task.id(), step.stepId(), task.attempt(), StepStatus.MODEL_RUNNING,
+                StepStatus.FINAL_READY,
+                collected.outputTranscripts(),
+                collected.outputItems(),
+                now
+        ));
+        if (!batchPersisted) {
+            throw new IllegalStateException("最终模型输出失去 task attempt 写入权");
+        }
+        return withStepStatus(persistedStep, StepStatus.FINAL_READY, now);
     }
 
     /**
@@ -647,6 +784,29 @@ public final class RegularSessionTask implements SessionTask {
                 step.snapshotFingerprint(), step.toolCatalogHash(), step.worldStateHash(),
                 step.workspaceRevision(), step.createdAt(), now
         );
+    }
+
+    /**
+     * 保存一次完整模型响应按 Runtime 语义分类后的结果。
+     *
+     * <p>该记录是 Agent Loop 的阶段数据，不是新的领域模型。它把响应解析与后续的
+     * 停止原因裁决分开，避免主循环同时维护多个彼此相关的可变集合。</p>
+     *
+     * @param toolCalls 保持模型原始顺序的工具调用
+     * @param outputTranscripts 已完整形成、可以持久化的模型历史
+     * @param outputItems 已完整形成、可以持久化的生命周期事件
+     * @param responseText 拼接后的最终文本
+     * @param textOutputCount 文本输出项数量
+     * @param providerStateOutputCount Provider State 输出项数量
+     */
+    private record CollectedModelOutput(
+            List<ModelToolCallOutput> toolCalls,
+            List<TranscriptWrite> outputTranscripts,
+            List<ItemWrite> outputItems,
+            String responseText,
+            int textOutputCount,
+            int providerStateOutputCount
+    ) {
     }
 
     /**

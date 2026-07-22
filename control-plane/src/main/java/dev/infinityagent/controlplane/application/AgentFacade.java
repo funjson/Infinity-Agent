@@ -1,7 +1,6 @@
 package dev.infinityagent.controlplane.application;
 
 import dev.infinityagent.controlplane.api.error.TaskNotFoundException;
-import dev.infinityagent.controlplane.api.error.ThreadNotFoundException;
 import dev.infinityagent.controlplane.api.error.ModelNotRegisteredException;
 import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.domain.transcript.AgentItem;
@@ -12,6 +11,7 @@ import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.runtime.api.AgentRuntime;
+import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.api.RunTurnCommand;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
@@ -106,7 +106,7 @@ public class AgentFacade {
      */
     public AgentThread getThread(UUID threadId) {
         return stateStore.findThread(threadId)
-                .orElseThrow(() -> new ThreadNotFoundException(threadId));
+                .orElseThrow(() -> new AgentThreadNotFoundException(threadId));
     }
     /**
      * 查询 Agent Task，不存在时抛出业务异常。
@@ -133,7 +133,8 @@ public class AgentFacade {
         // Start 与 Steer 必须共享同一个 RunTurnCommand 输入边界；先构造命令可以确保
         // 超限或空白输入在读取 Thread、创建 Turn 或写入 Steer Inbox 之前稳定失败。
         RunTurnCommand command = new RunTurnCommand(threadId, message);
-        getThread(threadId);
+        // Thread 存在性由 Runtime 命令边界统一校验。Facade 不再先查询一次，避免正常
+        // 提交在进入 Submission Loop 前产生两次相同读取，也避免两个边界给出不同错误。
         return agentRuntime.submitTurn(command);
     }
     /**

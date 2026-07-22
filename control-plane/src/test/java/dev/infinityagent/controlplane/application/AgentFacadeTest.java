@@ -156,6 +156,21 @@ class AgentFacadeTest {
     }
 
     /**
+     * 合法输入只交给 Runtime 命令边界校验 Thread，Facade 不应执行重复状态读取。
+     */
+    @Test
+    void 合法提交不会在Facade重复查询Thread() {
+        Fixture fixture = new Fixture();
+        UUID threadId = UUID.randomUUID();
+        RunTurnCommand command = new RunTurnCommand(threadId, "继续分析 Runtime");
+
+        fixture.facade.submitTurn(threadId, command.userMessage());
+
+        verify(fixture.agentRuntime).submitTurn(command);
+        verifyNoInteractions(fixture.stateStore);
+    }
+
+    /**
      * 汇总控制面应用服务测试所需的依赖替身，避免各用例遗漏安全边界依赖。
      */
     private static final class Fixture {

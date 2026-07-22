@@ -34,6 +34,11 @@ SubmissionReceipt
 SubmissionDisposition
 ```
 
+Infinity 的 `SessionSubmissionLoop` 使用单线程虚拟线程和有界队列，这是 Java 宿主对 Codex
+Session 顺序分发语义的工程适配。队列消息的 `CompletableFuture` 只表示 START/STEER/INTERRUPT
+决策已经完成，不表示 Agent Task 已执行完成；业务分支返回普通结果，只有消息处理边界负责
+完成 Future，避免把异步回调传播到任务创建、Steer 条件写和补偿事务内部。
+
 当前阶段实现 START、STEER 和 INTERRUPT；Approval、Compact、Rollback 后续补齐。
 
 ## 2. SessionTask 与 Task Harness
@@ -84,6 +89,11 @@ ModelInvocationRuntime
 ToolCallRuntime
 TranscriptMapper
 ```
+
+`RegularSessionTask` 的主循环按公开语义划分为：构建持久化输入、模型采样、输出分类、
+完整批次持久化、工具执行与最终响应收口。辅助方法只对应这些真实阶段，不为单次调用的
+普通赋值创建额外抽象；`CollectedModelOutput` 只是同一次 sampling response 的阶段数据，
+不作为新的领域概念或 Codex 类型映射。
 
 当前 Infinity 模型网关仍是同步响应基线：只有完整 `ModelStep` 返回后才提交输出批次，
 尚未复现 Codex 的流式增量事件。该差异属于明确未完成边界，不能把同步 SDK 调用描述成

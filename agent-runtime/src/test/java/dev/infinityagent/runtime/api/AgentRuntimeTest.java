@@ -2,6 +2,7 @@ package dev.infinityagent.runtime.api;
 
 
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
+import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.harness.RegularSessionTask;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
@@ -70,6 +71,28 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentRuntimeTest {
+
+    /**
+     * 缺失 Thread 必须由 Runtime 命令边界返回稳定异常，且不能创建 Submission Loop。
+     */
+    @Test
+    void missingThreadIsRejectedAtRuntimeBoundary() {
+        try (Fixture fixture = new Fixture(
+                (request, cancellation) -> finalStep("unused"), List.of(), 4
+        )) {
+            UUID missingThreadId = UUID.randomUUID();
+
+            AgentThreadNotFoundException failure = assertThrows(
+                    AgentThreadNotFoundException.class,
+                    () -> fixture.runtime.submitTurn(
+                            new RunTurnCommand(missingThreadId, "missing thread")
+                    )
+            );
+
+            assertEquals(missingThreadId, failure.threadId());
+            assertTrue(fixture.store.findActiveTaskForThread(missingThreadId).isEmpty());
+        }
+    }
 
     /**
      * 验证只有显式 Active Turn 冲突可以转换为 Steer，普通持久化异常必须原样失败。

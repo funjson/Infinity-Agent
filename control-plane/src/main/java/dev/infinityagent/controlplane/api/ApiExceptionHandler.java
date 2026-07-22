@@ -2,10 +2,10 @@ package dev.infinityagent.controlplane.api;
 
 import dev.infinityagent.controlplane.api.error.ModelNotRegisteredException;
 import dev.infinityagent.controlplane.api.error.TaskNotFoundException;
-import dev.infinityagent.controlplane.api.error.ThreadNotFoundException;
 import dev.infinityagent.logging.AgentLogContext;
 import dev.infinityagent.logging.InfinityLogger;
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
+import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.workspace.path.WorkspaceAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -32,9 +32,9 @@ public class ApiExceptionHandler {
      * @param exception Thread 不存在异常
      * @return 不包含内部堆栈信息的错误载荷
      */
-    @ExceptionHandler(ThreadNotFoundException.class)
+    @ExceptionHandler(AgentThreadNotFoundException.class)
     @ResponseStatus(HttpStatus.NOT_FOUND)
-    Map<String, Object> handleThreadNotFound(ThreadNotFoundException exception) {
+    Map<String, Object> handleThreadNotFound(AgentThreadNotFoundException exception) {
         return error("THREAD_NOT_FOUND", "Agent Thread 不存在");
     }
 

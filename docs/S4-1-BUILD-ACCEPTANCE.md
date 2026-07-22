@@ -51,6 +51,14 @@ Enforcer 检查 Java/Maven 版本、重复依赖声明和依赖收敛。默认�
 
 原有 `RuntimeAcceptanceMain`、`ContextHarnessAcceptanceMain`、`WorkspacePhase4AcceptanceMain` 和 `RepositoryToolContractAcceptanceMain` 保留可读的场景编排，但由对应 JUnit Test 调用。因此任何断言、并发等待或资源清理失败都会使 Surefire 和整个 Reactor 失败。
 
+以下用例共同固定控制面与 Runtime 的新边界：
+
+- `AgentFacadeTest#合法提交不会在Facade重复查询Thread`：Facade 只构造统一命令并委托 Runtime，不预读 Thread；
+- `AgentRuntimeTest#missingThreadIsRejectedAtRuntimeBoundary`：Runtime 在创建 Submission Loop 前拒绝缺失 Thread；
+- `ThreadControllerTest#缺失Thread返回稳定404`：控制面把 Runtime 稳定异常映射为 404，且不回显内部标识。
+
+这些用例已加入源码，但本轮按用户要求没有执行，不能据此记录为已通过。
+
 单独执行场景时也必须通过 Maven：
 
 ```bash

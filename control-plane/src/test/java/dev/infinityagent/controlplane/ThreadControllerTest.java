@@ -10,6 +10,7 @@ import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.runtime.api.RunTurnCommand;
+import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
 import dev.infinityagent.runtime.submission.SubmissionDisposition;
@@ -158,6 +159,28 @@ class ThreadControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("input_required"))
                 .andExpect(jsonPath("$.actual_chars").value(0));
+    }
+
+    /**
+     * Runtime 的稳定 Thread 缺失异常必须映射为 404，且响应不能回显内部异常正文。
+     */
+    @Test
+    void 缺失Thread返回稳定404() throws Exception {
+        AgentFacade facade = mock(AgentFacade.class);
+        UUID threadId = UUID.randomUUID();
+        when(facade.submitTurn(threadId, "继续执行")).thenThrow(
+                new AgentThreadNotFoundException(threadId)
+        );
+
+        MvcResult result = mockMvc(facade)
+                .perform(post("/api/v1/threads/{threadId}/turns", threadId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"继续执行\"}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("THREAD_NOT_FOUND"))
+                .andReturn();
+
+        assertFalse(result.getResponse().getContentAsString().contains(threadId.toString()));
     }
 
     /**

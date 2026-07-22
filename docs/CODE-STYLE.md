@@ -78,7 +78,22 @@ System.getLogger
 - 扩展方式；
 - 关键约束。
 
-## 7. Runtime 不变量
+## 7. Spring 与 Lombok 注解
+
+- Spring 基础设施类使用 `@Service`、`@Configuration`、`@Bean`、`@RestController` 等职责注解；
+- 只有一个构造器时使用 Spring 原生隐式构造器注入，不额外添加没有语义增量的 `@Autowired`；
+- 禁止字段注入，依赖必须在对象创建时完整提供；
+- `agent-domain`、`model-spi`、`tool-spi` 和 `agent-runtime` 核心不依赖 Lombok；
+- 不使用 `@Data`、`@Slf4j`、`@SneakyThrows`，避免隐藏状态可变性、绕过 `InfinityLogger`
+  或改变异常契约；
+- 简单 Spring 配置载体只有在样板代码明显且不会隐藏构造校验时，才可以单独评估
+  `@Getter` 或 `@RequiredArgsConstructor`。引入 Lombok 本身不是重构目标，必须同时考虑
+  注解处理器、IDE 可读性和模块依赖成本。
+
+Java Record 优先用于纯数据载体。Domain 与 Runtime 的构造校验、并发边界和状态迁移保持
+显式代码，使读者能够直接追踪不变量，而不需要展开生成源码。
+
+## 8. Runtime 不变量
 
 - 任务终态由持久化 CAS 裁决；
 - 模型和工具正文不能进入安全事件和日志；

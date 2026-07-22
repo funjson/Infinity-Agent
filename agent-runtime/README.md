@@ -79,6 +79,11 @@ SessionSubmissionLoop（同一 Thread 串行）
                         └── 任务已变化：保留原冲突失败，不循环投递
 ```
 
+`SessionSubmissionLoop` 只在 `processSubmit` / `processInterrupt` 消息边界完成一次
+`CompletableFuture`。START、STEER、并发冲突和补偿分支均以普通同步返回值表达，深层方法
+不能持有或提前完成调用方 Future。这里的 Future 是“提交决策回执”，不是 Agent Task 的
+执行 Future；Task 生命周期由 `AgentTaskScheduler` 的 `TaskHandle` 单独表示。
+
 Runtime 不提供绕过 `SessionSubmissionLoop` 的公开 Steer 写入口。调用方始终使用
 `submitTurn` 提交补充输入，由 Submission Loop 在同一 Thread 内决定启动新 Turn 还是
 写入活动 Task 的持久化收件箱。这样输入与并发中断、任务终结之间只有一条可解释的排序路径。
@@ -126,6 +131,8 @@ fresh input 已完成首次采样？
 仅把变化 Section 注入 Transcript
     ↓
 模型采样
+    ↓
+分类完整文本、Provider State 与 Tool Call
     ↓
 把同一次模型响应的文本、私有状态和全部 Tool Call 作为一个批次持久化
     ↓
@@ -291,6 +298,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `FatalToolExecutionException` | 工具破坏 Runtime 不变量，当前任务必须失败。 |
 | `MaximumStepsExceededException` | Agent 超出步骤预算。 |
 | `ModelResponseTerminatedException` | 表示供应商响应以 MAX_OUTPUT 或 FAILED 非正常结束，并携带已完成输出交给 Harness 原子收口。 |
+| `AgentThreadNotFoundException` | Runtime 命令引用不存在的 Thread；由不同宿主映射为各自协议错误。 |
 | `ModelConfigurationDriftException` | 当前节点模型配置与 Turn 冻结快照不兼容，稳定返回 `MODEL_CONFIGURATION_DRIFT`。 |
 | `ModelConfigurationDriftKind` | 区分模型删除、协议、四个能力位、Profile、Route 与任务配置漂移。 |
 | `ReconciliationRequiredException` | 外部副作用无法确认，需要人工对账。 |
@@ -303,7 +311,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 |---|---|
 | `AgentHarness` | 统一任务启动、成功、失败、中断和对账终态，并以 CAS 解决并发终态竞争。 |
 | `SessionTask` | 可扩展工作流接口，对应普通执行、审查、压缩等任务类型。 |
-| `RegularSessionTask` | 实现模型—工具—观察循环、fresh input/Steer 顺序、未完成 Step 与 FINAL_READY 恢复。 |
+| `RegularSessionTask` | 按“采样请求、响应分类、批次持久化、工具执行、最终收口”阶段实现模型—工具—观察循环，并处理 fresh input/Steer 顺序、未完成 Step 与 FINAL_READY 恢复。 |
 | `SessionTaskResult` | SessionTask 正常退出时交给 Harness 的 FINAL_READY Step 标识和已持久化最终文本。 |
 | `TaskExecutionContext` | 向 SessionTask 提供存储、步骤工厂、模型运行时、工具运行时和时钟。 |
 
@@ -327,7 +335,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 
 | 类 | 职责 |
 |---|---|
-| `SessionSubmissionLoop` | 使用单线程队列串行化一个 Thread 的提交和中断操作。 |
+| `SessionSubmissionLoop` | 使用单线程队列串行化一个 Thread 的提交和中断；仅在消息边界完成提交决策 Future。 |
 | `SubmissionDisposition` | 表示输入启动了新任务还是被注入为 Steer。 |
 | `SubmissionReceipt` | 返回 submission、Thread、Turn、Task 和任务句柄。 |
 

@@ -1,6 +1,8 @@
 # Infinity Agent（无限 Agent）
 
-Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模型 Coding Agent Runtime。项目以 OpenAI Codex 的公开 Runtime 设计为对齐参考，但保持独立实现；模型协议、工具能力、执行编排、持久化和控制面通过明确模块边界隔离。
+Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模型通用 Agent Runtime。项目以 OpenAI Codex 公开的 Runtime 设计为主要参考，但保持独立实现；软件工程与代码仓库只是当前第一个落地和验收执行域，不是 Runtime 的能力边界。模型协议、工具能力、执行编排、持久化和控制面通过明确模块边界隔离。
+
+项目不把 Codex 的具体 Rust 类型机械翻译成 Java，也不为“看起来完整”自行发明产品能力。每个核心流程必须能够说明对应的 Codex 参考语义；因 Java、MySQL 或跨进程部署产生的差异，会明确标记为 **Infinity 工程适配**。
 
 ## 当前版本
 

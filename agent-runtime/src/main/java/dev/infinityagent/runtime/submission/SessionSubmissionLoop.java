@@ -2,6 +2,7 @@ package dev.infinityagent.runtime.submission;
 
 import dev.infinityagent.logging.InfinityLogger;
 import dev.infinityagent.runtime.api.RunTurnCommand;
+import dev.infinityagent.runtime.api.RunTurnResult;
 import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.scheduler.ActiveTaskHandle;
@@ -42,7 +43,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
     private final UUID threadId;
     private final AgentStateStore stateStore;
     private final AgentTaskScheduler scheduler;
-    private final Function<RunTurnCommand, AgentTask> taskFactory;
+    private final Function<RunTurnCommand, AgentTask> activeTaskFactory;
     private final Clock clock;
     private final ArrayBlockingQueue<Operation> queue;
     private final ExecutorService dispatcher;
@@ -54,7 +55,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      * @param threadId 会话标识
      * @param stateStore 持久化状态端口
      * @param scheduler 任务调度器
-     * @param taskFactory 新任务持久化工厂
+     * @param activeTaskFactory 在 Active Turn 事务中创建新任务的函数
      * @param clock 统一时钟
      * @param capacity Thread 级输入队列容量
      */
@@ -62,14 +63,17 @@ public final class SessionSubmissionLoop implements AutoCloseable {
             UUID threadId,
             AgentStateStore stateStore,
             AgentTaskScheduler scheduler,
-            Function<RunTurnCommand, AgentTask> taskFactory,
+            Function<RunTurnCommand, AgentTask> activeTaskFactory,
             Clock clock,
             int capacity
     ) {
         this.threadId = Objects.requireNonNull(threadId, "threadId must not be null");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
-        this.taskFactory = Objects.requireNonNull(taskFactory, "taskFactory must not be null");
+        this.activeTaskFactory = Objects.requireNonNull(
+                activeTaskFactory,
+                "activeTaskFactory must not be null"
+        );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         if (capacity < 1) {
             throw new IllegalArgumentException("capacity must be positive");
@@ -91,9 +95,9 @@ public final class SessionSubmissionLoop implements AutoCloseable {
         if (!threadId.equals(command.threadId())) {
             throw new IllegalArgumentException("command belongs to another thread");
         }
-        CompletableFuture<SubmissionReceipt> reply = new CompletableFuture<>();
-        offer(new SubmitOperation(command, reply));
-        return join(reply);
+        CompletableFuture<SubmissionReceipt> submissionDecision = new CompletableFuture<>();
+        offer(new SubmitOperation(command, submissionDecision));
+        return awaitDecision(submissionDecision);
     }
     /**
      * 将中断操作排入与用户输入相同的有序队列。
@@ -103,9 +107,9 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     public boolean interrupt(TaskAbortReason reason) {
         Objects.requireNonNull(reason, "reason must not be null");
-        CompletableFuture<Boolean> reply = new CompletableFuture<>();
-        offer(new InterruptOperation(reason, reply));
-        return join(reply);
+        CompletableFuture<Boolean> interruptionDecision = new CompletableFuture<>();
+        offer(new InterruptOperation(reason, interruptionDecision));
+        return awaitDecision(interruptionDecision);
     }
 
     /**
@@ -164,69 +168,93 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      * 入队和新任务分配具有稳定顺序；跨 JVM 竞争仍由存储层条件写入裁决。</p>
      */
     private void processSubmit(SubmitOperation operation) {
-        AgentTask allocatedTask = null;
         try {
-            UUID submissionId = UUID.randomUUID();
-            // 最多重读一次活动任务：第一次 Steer 失败可能只是目标任务恰好完成。
-            // 第二次仍无活动任务后才创建新 Turn，防止竞态造成重复分配。
-            for (int resolutionAttempt = 0; resolutionAttempt < 2; resolutionAttempt++) {
-                Optional<ActiveTaskHandle> active = activeTaskForThread();
-                if (active.isEmpty()) {
-                    break;
-                }
-                ActiveTaskHandle target = active.orElseThrow();
-                if (tryCompleteSteer(operation, submissionId, target)) {
-                    return;
-                }
+            // Future 只在消息处理边界完成一次。下层方法返回普通结果，不能跨层持有
+            // 回调对象；这样 START/STEER 分支和异常路径可以按同步流程从上到下阅读。
+            operation.submissionDecision().complete(resolveSubmission(operation.command()));
+        } catch (RuntimeException failure) {
+            operation.submissionDecision().completeExceptionally(failure);
+        }
+    }
 
-                // 当前事务与任务完成发生竞态。对于本地任务，内存完成屏障可以给出确定结果；
-                // 对于远端租约拥有者，在分配新 Turn 前需要再次读取持久化状态。
-                // 这样既避免重复创建 Turn，也避免无限等待远端内存信号。
-                target.handle().localCompletion().ifPresent(CompletableFuture::join);
+    /**
+     * 以同步决策流程解析一次输入应该 START 还是 STEER。
+     *
+     * <p>该方法虽然运行在分发器虚拟线程中，但内部不创建额外异步链。唯一需要等待的
+     * 本地任务完成屏障用于解决“观察到活动任务、条件 Steer 时任务刚好结束”的竞争。</p>
+     *
+     * @param command 当前用户输入命令
+     * @return STARTED 或 STEERED 回执
+     */
+    private SubmissionReceipt resolveSubmission(RunTurnCommand command) {
+        UUID submissionId = UUID.randomUUID();
+        // 最多重读一次活动任务：第一次 Steer 失败可能只是目标任务恰好完成。
+        // 第二次仍无活动任务后才创建新 Turn，防止竞态造成重复分配。
+        for (int resolutionAttempt = 0; resolutionAttempt < 2; resolutionAttempt++) {
+            Optional<ActiveTaskHandle> active = activeTaskForThread();
+            if (active.isEmpty()) {
+                break;
+            }
+            ActiveTaskHandle target = active.orElseThrow();
+            Optional<SubmissionReceipt> steered = trySteer(command, submissionId, target);
+            if (steered.isPresent()) {
+                return steered.orElseThrow();
             }
 
-            // 任务和 Turn 必须先持久化，再进入有界调度器，确保后续 Lease、事件和
-            // 错误都能关联稳定标识；准入失败会由 cancelRejectedAllocation 收口。
+            // 当前事务与任务完成发生竞态。对于本地任务，内存完成屏障可以给出确定结果；
+            // 对于远端租约拥有者，在分配新 Turn 前需要再次读取持久化状态。
+            Optional<CompletableFuture<RunTurnResult>> localTaskCompletion =
+                    target.handle().localCompletion();
+            if (localTaskCompletion.isPresent()) {
+                awaitDecision(localTaskCompletion.orElseThrow());
+            }
+        }
+        return startNewTask(command, submissionId);
+    }
+
+    /**
+     * 持久化并调度新的 Turn/Task；跨节点 Active Turn 冲突只允许转化为一次 Steer。
+     *
+     * @param command 当前用户输入命令
+     * @param submissionId 稳定提交标识
+     * @return 新任务回执或并发冲突转换后的 Steer 回执
+     */
+    private SubmissionReceipt startNewTask(RunTurnCommand command, UUID submissionId) {
+        AgentTask allocatedTask = null;
+        try {
             AgentTask task;
             try {
-                task = taskFactory.apply(operation.command);
+                // 任务和 Turn 必须先原子持久化，再进入有界调度器，确保 Lease、事件和
+                // 失败补偿都能关联稳定标识。
+                task = activeTaskFactory.apply(command);
             } catch (ActiveTaskConflictException conflict) {
-                // 两个 JVM 可能同时在首次读取时看不到 Active Turn。数据库行锁只允许
-                // 一个 START 胜出；失败方仅针对这个显式裁决重读一次活动任务并尝试
-                // 一次 Steer。其他持久化异常不会进入该分支，避免误吞真实故障。
-                if (resolveConcurrentStartAsSteer(operation, submissionId, conflict)) {
-                    return;
+                // 两个 JVM 可能同时看不到 Active Turn。数据库行锁只允许一个 START
+                // 胜出；失败方只针对这个显式裁决重读一次，其他存储异常不能伪装成 Steer。
+                Optional<SubmissionReceipt> steered = resolveConcurrentStartAsSteer(
+                        command,
+                        submissionId,
+                        conflict
+                );
+                if (steered.isPresent()) {
+                    return steered.orElseThrow();
                 }
                 throw conflict;
             }
             allocatedTask = task;
             TaskHandle handle = scheduler.submit(task.id());
-            operation.reply.complete(new SubmissionReceipt(
+            return new SubmissionReceipt(
                     submissionId,
                     threadId,
                     task.turnId(),
                     task.id(),
                     SubmissionDisposition.STARTED,
                     handle
-            ));
+            );
         } catch (RuntimeException failure) {
             if (allocatedTask != null) {
-                try {
-                    cancelRejectedAllocation(allocatedTask, failure);
-                } catch (RuntimeException finalizationFailure) {
-                    // 提交回执不能因为补偿事务再次失败而永久挂起。原始准入异常仍是
-                    // 调用方需要观察的主失败，持久化补偿失败作为 suppressed 交给恢复扫描。
-                    failure.addSuppressed(finalizationFailure);
-                    LOGGER.error(
-                            "infinity.agent.task.admission_finalization_failed",
-                            allocatedTask.threadId(),
-                            allocatedTask.turnId(),
-                            allocatedTask.id(),
-                            finalizationFailure
-                    );
-                }
+                compensateRejectedAllocation(allocatedTask, failure);
             }
-            operation.reply.completeExceptionally(failure);
+            throw failure;
         }
     }
 
@@ -256,13 +284,13 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      * 状态竞争，则保留原 {@link ActiveTaskConflictException} 失败；不能循环重试并把输入
      * 投递到语义上不同的后续 Turn。</p>
      *
-     * @param operation 当前提交操作
+     * @param command 当前用户输入命令
      * @param submissionId 稳定提交标识
      * @param conflict Store 返回的活动槽位竞争裁决
-     * @return 输入已成功投递给当前活动任务时返回 {@code true}
+     * @return 成功投递时返回 Steer 回执，目标任务已变化时返回空
      */
-    private boolean resolveConcurrentStartAsSteer(
-            SubmitOperation operation,
+    private Optional<SubmissionReceipt> resolveConcurrentStartAsSteer(
+            RunTurnCommand command,
             UUID submissionId,
             ActiveTaskConflictException conflict
     ) {
@@ -275,11 +303,12 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                     conflict.activeTaskId(),
                     "submissionId=" + submissionId + " reason=ACTIVE_TASK_NOT_FOUND"
             );
-            return false;
+            return Optional.empty();
         }
 
         ActiveTaskHandle target = active.orElseThrow();
-        if (!tryCompleteSteer(operation, submissionId, target)) {
+        Optional<SubmissionReceipt> steered = trySteer(command, submissionId, target);
+        if (steered.isEmpty()) {
             LOGGER.warn(
                     "infinity.agent.input.start_conflict_unresolved",
                     threadId,
@@ -287,7 +316,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                     target.taskId(),
                     "submissionId=" + submissionId + " reason=ACTIVE_TASK_CHANGED"
             );
-            return false;
+            return Optional.empty();
         }
         LOGGER.info(
                 "infinity.agent.input.start_conflict_resolved",
@@ -297,14 +326,22 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 "submissionId=" + submissionId
                         + " winningTaskId=" + conflict.activeTaskId()
         );
-        return true;
+        return steered;
     }
 
     /**
      * 以条件写入方式把输入投递给仍处于活动状态的目标任务。
+     *
+     * <p>该方法只返回普通结果，不完成 Submission Future。异步响应边界统一保留在
+     * {@link #processSubmit(SubmitOperation)}，避免深层分支提前完成等待方。</p>
+     *
+     * @param command 当前用户输入命令
+     * @param submissionId 稳定提交标识
+     * @param target 当前观察到的活动任务
+     * @return 条件写入成功时返回回执，失去活动任务竞争时返回空
      */
-    private boolean tryCompleteSteer(
-            SubmitOperation operation,
+    private Optional<SubmissionReceipt> trySteer(
+            RunTurnCommand command,
             UUID submissionId,
             ActiveTaskHandle target
     ) {
@@ -313,12 +350,12 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 threadId,
                 target.turnId(),
                 target.taskId(),
-                operation.command.userMessage(),
+                command.userMessage(),
                 false,
                 clock.instant()
         );
         if (queued.isEmpty()) {
-            return false;
+            return Optional.empty();
         }
         LOGGER.info(
                 "infinity.agent.input.steered",
@@ -327,7 +364,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 target.taskId(),
                 "submissionId=" + submissionId + " localOwner=" + target.handle().isLocal()
         );
-        operation.reply.complete(new SubmissionReceipt(
+        return Optional.of(new SubmissionReceipt(
                 submissionId,
                 threadId,
                 target.turnId(),
@@ -335,7 +372,33 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 SubmissionDisposition.STEERED,
                 target.handle()
         ));
-        return true;
+    }
+
+    /**
+     * 对已经持久化、但未被调度器接纳的任务执行补偿收口。
+     *
+     * <p>补偿失败不能替换原始准入异常，否则调用方会看到次要故障，恢复扫描也失去
+     * 原任务失败原因。补偿异常作为 suppressed 保留，并记录不含输入正文的安全事件。</p>
+     *
+     * @param task 已经持久化的新任务
+     * @param admissionFailure 原始调度准入异常
+     */
+    private void compensateRejectedAllocation(
+            AgentTask task,
+            RuntimeException admissionFailure
+    ) {
+        try {
+            cancelRejectedAllocation(task, admissionFailure);
+        } catch (RuntimeException finalizationFailure) {
+            admissionFailure.addSuppressed(finalizationFailure);
+            LOGGER.error(
+                    "infinity.agent.task.admission_finalization_failed",
+                    task.threadId(),
+                    task.turnId(),
+                    task.id(),
+                    finalizationFailure
+            );
+        }
     }
 
     /**
@@ -374,46 +437,51 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     private void processInterrupt(InterruptOperation operation) {
         try {
-            if (scheduler.interruptThread(threadId, operation.reason)) {
-                operation.reply.complete(true);
-                return;
-            }
-
-            AgentTask active = stateStore.findActiveTaskForThread(threadId).orElse(null);
-            if (active == null) {
-                operation.reply.complete(false);
-                return;
-            }
-            var now = clock.instant();
-            TaskInterruptionOutcome outcome = stateStore.requestTaskInterruption(
-                    new TaskInterruptionRequest(
-                            active.id(),
-                            active.attempt(),
-                            new ItemWrite(
-                                    UUID.randomUUID(),
-                                    AgentItemType.TASK_CANCELLATION_REQUESTED,
-                                    EventPayloads.cancellationRequested(
-                                            operation.reason,
-                                            "SUBMISSION_LOOP"
-                                    ),
-                                    now
-                            )
-                    )
-            );
-            boolean requested = outcome != TaskInterruptionOutcome.LOST_RACE;
-            if (outcome == TaskInterruptionOutcome.REQUESTED) {
-                LOGGER.warn(
-                        "infinity.agent.task.remote_cancellation_requested",
-                        active.threadId(),
-                        active.turnId(),
-                        active.id(),
-                        "reason=" + operation.reason.name()
-                );
-            }
-            operation.reply.complete(requested);
+            operation.interruptionDecision().complete(resolveInterruption(operation.reason()));
         } catch (RuntimeException failure) {
-            operation.reply.completeExceptionally(failure);
+            operation.interruptionDecision().completeExceptionally(failure);
         }
+    }
+
+    /**
+     * 同步解析并提交一次 Thread 中断请求。
+     *
+     * @param reason 稳定中断原因
+     * @return 已通知本地任务或持久化远端中断时返回 {@code true}
+     */
+    private boolean resolveInterruption(TaskAbortReason reason) {
+        if (scheduler.interruptThread(threadId, reason)) {
+            return true;
+        }
+
+        AgentTask active = stateStore.findActiveTaskForThread(threadId).orElse(null);
+        if (active == null) {
+            return false;
+        }
+        var now = clock.instant();
+        TaskInterruptionOutcome outcome = stateStore.requestTaskInterruption(
+                new TaskInterruptionRequest(
+                        active.id(),
+                        active.attempt(),
+                        new ItemWrite(
+                                UUID.randomUUID(),
+                                AgentItemType.TASK_CANCELLATION_REQUESTED,
+                                EventPayloads.cancellationRequested(reason, "SUBMISSION_LOOP"),
+                                now
+                        )
+                )
+        );
+        boolean requested = outcome != TaskInterruptionOutcome.LOST_RACE;
+        if (outcome == TaskInterruptionOutcome.REQUESTED) {
+            LOGGER.warn(
+                    "infinity.agent.task.remote_cancellation_requested",
+                    active.threadId(),
+                    active.turnId(),
+                    active.id(),
+                    "reason=" + reason.name()
+            );
+        }
+        return requested;
     }
     /**
      * 停止分发器，并让队列中尚未处理的操作以异常完成。
@@ -436,13 +504,13 @@ public final class SessionSubmissionLoop implements AutoCloseable {
     /**
      * 等待提交操作完成，并保留其 Runtime 异常类型。
      *
-     * @param future 提交操作完成信号
+     * @param decision 提交或中断决策完成信号
      * @param <T> 结果类型
      * @return 操作结果
      */
-    private static <T> T join(CompletableFuture<T> future) {
+    private static <T> T awaitDecision(CompletableFuture<T> decision) {
         try {
-            return future.join();
+            return decision.join();
         } catch (CompletionException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof RuntimeException runtime) {
@@ -461,8 +529,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
          *
          * @param failure 关闭或分发异常
          */
-        default void fail(RuntimeException failure) {
-        }
+        void fail(RuntimeException failure);
     }
 
     /**
@@ -470,7 +537,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     private record SubmitOperation(
             RunTurnCommand command,
-            CompletableFuture<SubmissionReceipt> reply
+            CompletableFuture<SubmissionReceipt> submissionDecision
     ) implements Operation {
         /**
          * 在提交循环关闭或分发失败时完成异常结果。
@@ -479,7 +546,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
          */
         @Override
         public void fail(RuntimeException failure) {
-            reply.completeExceptionally(failure);
+            submissionDecision.completeExceptionally(failure);
         }
     }
 
@@ -488,7 +555,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     private record InterruptOperation(
             TaskAbortReason reason,
-            CompletableFuture<Boolean> reply
+            CompletableFuture<Boolean> interruptionDecision
     ) implements Operation {
         /**
          * 在中断操作无法分发时完成异常结果。
@@ -497,7 +564,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
          */
         @Override
         public void fail(RuntimeException failure) {
-            reply.completeExceptionally(failure);
+            interruptionDecision.completeExceptionally(failure);
         }
     }
 
@@ -506,6 +573,16 @@ public final class SessionSubmissionLoop implements AutoCloseable {
      */
     private enum StopOperation implements Operation {
         /** 唯一停止哨兵实例。 */
-        INSTANCE
+        INSTANCE;
+
+        /**
+         * 停止哨兵没有调用方等待结果，因此关闭清理时无需传播异常。
+         *
+         * @param failure 分发器关闭异常
+         */
+        @Override
+        public void fail(RuntimeException failure) {
+            // Stop 只负责唤醒 queue.take，没有对应 Future，也没有需要失败的调用方。
+        }
     }
 }

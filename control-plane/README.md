@@ -45,13 +45,12 @@ dev.infinityagent.controlplane
 | `InfinityAgentApplication` | Spring Boot 4 启动入口。 |
 | `AgentRuntimeConfiguration` | 组装时钟、模型、工具目录、步骤工厂、模型运行时、工具运行时、Harness、Scheduler 和 Runtime。 |
 | `InfinityAgentRuntimeProperties` | 绑定 `infinity.agent.runtime` 配置并校验并发、Lease、重试和步骤预算。 |
-| `AgentFacade` | 提供创建 Thread、异步提交输入、查询、中断和恢复；创建前只以完整 `ModelRef` 查询 `ModelInfoCatalog`，供应商发现目录不参与授权。 |
+| `AgentFacade` | 提供创建 Thread、异步提交输入、查询、中断和恢复；提交时不重复查询 Thread，会话存在性由 Runtime 命令边界统一裁决。 |
 | `ThreadController` | 提供 Thread 创建、查询、提交 Turn 和 Item 查询接口。 |
 | `TaskController` | 提供 Task 查询和中断接口。 |
 | `RuntimeController` | 提供 Runtime 恢复扫描等运维接口。 |
 | `ApiExceptionHandler` | 把输入、模型、工作区、状态冲突、容量和意外异常映射为稳定 HTTP 响应，避免泄露正文或内部异常。 |
 | `ModelNotRegisteredException` | 表示精确 `providerId + modelId` 未登记，不把供应商异常正文带入 HTTP 响应。 |
-| `ThreadNotFoundException` | Thread 不存在的应用异常。 |
 | `TaskNotFoundException` | Task 不存在的应用异常。 |
 | `RuntimeRecoveryMonitor` | 启动时及运行期间周期扫描失效 Lease；这是 MySQL 多进程部署适配，不冒充 Codex 本地 Runtime 组件。 |
 | `InfinityWorkspaceProperties` | 绑定逻辑工作区、真实根目录、项目指令后备文件名和全部读取预算。 |
@@ -72,6 +71,10 @@ import tools.jackson.databind.json.JsonMapper;
 生产控制面只注册显式启用的真实模型供应商和当前阶段正式仓库工具。`model-fake` 与回显工具只用于模块测试，
 不会作为生产 Bean 暴露。Spring Boot 4 代码统一使用 Jackson 3 的 `tools.jackson.*` 类型，禁止重新引入
 Boot 3 时代的 `com.fasterxml.jackson.databind.ObjectMapper`。
+
+控制面使用 `@Service`、`@Configuration`、`@Bean` 和 `@RestController` 表达 Spring 组件职责。
+单构造器 Bean 采用 Spring 原生隐式构造器注入，不添加重复的 `@Autowired`，也不使用字段注入。
+当前没有为了省略少量构造器而引入 Lombok；Domain/Runtime 的校验和依赖边界保持显式代码。
 
 ## 6. 日志
 
@@ -143,6 +146,11 @@ HTTP 创建 Thread 时可以提供 `workspaceId` 和 `workingDirectory`。控制
 生产控制面只提供异步 `POST /api/v1/threads/{threadId}/turns`，并返回 202 `SubmissionReceipt`。
 Start 与 Steer 共用 `RunTurnCommand`；控制面不提供阻塞式 `/turns:run`。`AgentRuntime.runTurn`
 只保留给 Runtime 模块测试与嵌入式诊断。
+
+`RunTurnCommand` 负责无副作用的输入不变量校验；Thread 存在性由 `AgentRuntime` 校验并以
+`AgentThreadNotFoundException` 表达，控制面仅把它映射为 404。`AgentFacade` 不在调用
+Runtime 前重复读取 Thread；真正创建新 Turn 时，Store 仍需在 Active Turn 事务中重新锁定
+并校验 Thread，这属于并发裁决而不是重复参数校验。
 
 空白或缺失输入返回 Infinity 工程适配码 `input_required`；超过 `1 << 20` 个 Unicode code point
 返回 Codex 公开号 `input_too_large`，响应只包含 `actual_chars` 与 `max_chars`。请求 DTO、领域对象与 MySQL 列共同限制：

@@ -41,8 +41,9 @@ Attempt 拒写、模型快照往返、非正常模型响应收口和 V9 重复�
 ## 4. 低负载收尾检查
 
 本轮只进行了低负载的文件状态、Migration 序列、过时术语和文档同步检查；收尾后的
-`git diff --check` 退出码为 0。源码策略、中文 Javadoc 和完整 Maven 门禁仍由下面的正式命令
-统一裁决，不能从空白检查或静态阅读推导为已经通过。
+`git diff --check` 退出码为 0，`JavaCommentAudit` 通过。Python 3 未安装，因此
+`check-source-policy.py` 未执行；源码策略和完整 Maven 门禁仍由下面的正式命令统一裁决，
+不能从空白检查、注释检查或静态阅读推导为功能测试已经通过。
 
 本轮没有读取或调用 DeepSeek、GLM 或其他真实供应商 API Key，也没有运行真实供应商请求。
 
