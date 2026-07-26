@@ -13,6 +13,7 @@ import dev.infinityagent.runtime.exception.ModelConfigurationDriftException;
 import dev.infinityagent.runtime.exception.ModelResponseTerminatedException;
 import dev.infinityagent.runtime.exception.ReconciliationRequiredException;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.compaction.ContextCompactionRuntime;
 import dev.infinityagent.runtime.goal.GoalUsageTracker;
 import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.store.AgentStateStore;
@@ -72,6 +73,7 @@ public final class AgentHarness {
     private final ModelInvocationRuntime modelRuntime;
     private final ToolCallRuntime toolRuntime;
     private final GoalUsageTracker goalUsageTracker;
+    private final ContextCompactionRuntime compactionRuntime;
     private final TurnErrorListener turnErrorListener;
     private final Clock clock;
     private final Map<TaskKind, SessionTask> taskImplementations;
@@ -104,6 +106,7 @@ public final class AgentHarness {
                 toolRuntime,
                 GoalUsageTracker.noop(),
                 TurnErrorListener.noop(),
+                ContextCompactionRuntime.noop(),
                 clock,
                 tasks
         );
@@ -139,6 +142,7 @@ public final class AgentHarness {
                 toolRuntime,
                 goalUsageTracker,
                 TurnErrorListener.noop(),
+                ContextCompactionRuntime.noop(),
                 clock,
                 tasks
         );
@@ -168,6 +172,46 @@ public final class AgentHarness {
             Clock clock,
             List<? extends SessionTask> tasks
     ) {
+        this(
+                stateStore,
+                stepContextFactory,
+                modelInfoCatalog,
+                modelRuntime,
+                toolRuntime,
+                goalUsageTracker,
+                turnErrorListener,
+                ContextCompactionRuntime.noop(),
+                clock,
+                tasks
+        );
+    }
+
+    /**
+     * 创建带 Goal、Turn Error 和 Context Compaction 扩展的统一任务外壳。
+     *
+     * @param stateStore 持久化状态端口
+     * @param stepContextFactory 步骤快照工厂
+     * @param modelInfoCatalog 当前节点模型目录
+     * @param modelRuntime 模型调用运行时
+     * @param toolRuntime 工具调用运行时
+     * @param goalUsageTracker Goal 使用量记录扩展
+     * @param turnErrorListener Turn 错误终态扩展
+     * @param compactionRuntime 采样安全点上下文压缩扩展
+     * @param clock 统一时钟
+     * @param tasks 已注册的 SessionTask 实现
+     */
+    public AgentHarness(
+            AgentStateStore stateStore,
+            StepContextFactory stepContextFactory,
+            ModelInfoCatalog modelInfoCatalog,
+            ModelInvocationRuntime modelRuntime,
+            ToolCallRuntime toolRuntime,
+            GoalUsageTracker goalUsageTracker,
+            TurnErrorListener turnErrorListener,
+            ContextCompactionRuntime compactionRuntime,
+            Clock clock,
+            List<? extends SessionTask> tasks
+    ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.stepContextFactory = Objects.requireNonNull(
                 stepContextFactory,
@@ -186,6 +230,10 @@ public final class AgentHarness {
         this.turnErrorListener = Objects.requireNonNull(
                 turnErrorListener,
                 "turnErrorListener must not be null"
+        );
+        this.compactionRuntime = Objects.requireNonNull(
+                compactionRuntime,
+                "compactionRuntime must not be null"
         );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         Objects.requireNonNull(tasks, "tasks must not be null");
@@ -239,6 +287,7 @@ public final class AgentHarness {
                 modelRuntime,
                 toolRuntime,
                 goalUsageTracker,
+                compactionRuntime,
                 clock
         );
         try {

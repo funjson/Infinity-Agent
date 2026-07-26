@@ -30,6 +30,33 @@ management:
 
 infinity:
   agent:
+    compaction:
+      enabled: ${INFINITY_AGENT_COMPACTION_ENABLED:true}
+      maximum-context-tokens: ${INFINITY_AGENT_COMPACTION_MAXIMUM_CONTEXT_TOKENS:128000}
+      trigger-tokens: ${INFINITY_AGENT_COMPACTION_TRIGGER_TOKENS:96000}
+      retain-recent-entries: ${INFINITY_AGENT_COMPACTION_RETAIN_RECENT_ENTRIES:12}
+      maximum-summary-characters: ${INFINITY_AGENT_COMPACTION_MAXIMUM_SUMMARY_CHARACTERS:24000}
+      maximum-attempts: ${INFINITY_AGENT_COMPACTION_MAXIMUM_ATTEMPTS:2}
+    memory:
+      enabled: ${INFINITY_MEMORY_ENABLED:false}
+      provider-id: ${INFINITY_MEMORY_PROVIDER_ID:fake}
+      model-id: ${INFINITY_MEMORY_MODEL_ID:deterministic-v1}
+      scan-interval: ${INFINITY_MEMORY_SCAN_INTERVAL:1m}
+      lease-duration: ${INFINITY_MEMORY_LEASE_DURATION:2m}
+      extraction-batch-size: ${INFINITY_MEMORY_EXTRACTION_BATCH_SIZE:4}
+      extraction-concurrency: ${INFINITY_MEMORY_EXTRACTION_CONCURRENCY:2}
+      consolidation-batch-size: ${INFINITY_MEMORY_CONSOLIDATION_BATCH_SIZE:32}
+      maximum-extraction-attempts: ${INFINITY_MEMORY_MAXIMUM_EXTRACTION_ATTEMPTS:3}
+      maximum-source-characters: ${INFINITY_MEMORY_MAXIMUM_SOURCE_CHARACTERS:120000}
+      maximum-output-tokens: ${INFINITY_MEMORY_MAXIMUM_OUTPUT_TOKENS:4096}
+      summary-context-characters: ${INFINITY_MEMORY_SUMMARY_CONTEXT_CHARACTERS:8000}
+    skills:
+      enabled: ${INFINITY_SKILLS_ENABLED:false}
+      roots: ${INFINITY_SKILLS_ROOTS:}
+      maximum-content-bytes: ${INFINITY_SKILLS_MAXIMUM_CONTENT_BYTES:131072}
+    mcp:
+      enabled: ${INFINITY_MCP_ENABLED:false}
+      servers: {}
     runtime:
       max-steps: ${INFINITY_AGENT_MAX_STEPS:16}
       max-output-tokens: ${INFINITY_AGENT_MAX_OUTPUT_TOKENS:8192}

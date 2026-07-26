@@ -1,5 +1,6 @@
 package dev.infinityagent.runtime.store;
 
+import dev.infinityagent.compaction.model.CompactionRecord;
 import dev.infinityagent.domain.task.TaskStatus;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
@@ -52,6 +53,8 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     private final Map<UUID, ToolExecutionRecord> toolExecutions = new HashMap<>();
     private final List<AgentItem> items = new ArrayList<>();
     private final List<TranscriptEntry> transcript = new ArrayList<>();
+    private final Map<UUID, CompactionRecord> latestCompactions = new HashMap<>();
+    private final Set<Long> compactedTranscriptSequences = new java.util.HashSet<>();
     private final List<QueuedInput> queuedInputs = new ArrayList<>();
     private final AtomicLong itemSequence = new AtomicLong();
     private final AtomicLong transcriptSequence = new AtomicLong();
@@ -829,10 +832,71 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
      */
     @Override
     public synchronized List<TranscriptEntry> listThreadTranscript(UUID threadId) {
-        return transcript.stream()
+        List<TranscriptEntry> visible = new ArrayList<>();
+        CompactionRecord compaction = latestCompactions.get(threadId);
+        if (compaction != null) {
+            // Replacement History 必须排在未压缩尾部之前。合成条目只服务模型投影，
+            // canonical Transcript 仍保留全部旧条目用于审计和精确恢复。
+            visible.add(new TranscriptEntry(
+                    compaction.compactedThroughSequence(),
+                    compaction.compactionId(),
+                    compaction.threadId(),
+                    compaction.turnId(),
+                    compaction.taskId(),
+                    null,
+                    TranscriptEntryType.CONTEXT,
+                    null,
+                    null,
+                    null,
+                    "<context-compaction>\n" + compaction.summary()
+                            + "\n</context-compaction>",
+                    compaction.installedAt()
+            ));
+        }
+        transcript.stream()
                 .filter(entry -> entry.threadId().equals(threadId))
+                .filter(entry -> !compactedTranscriptSequences.contains(entry.sequence()))
                 .sorted(Comparator.comparingLong(TranscriptEntry::sequence))
-                .toList();
+                .forEach(visible::add);
+        return List.copyOf(visible);
+    }
+
+    /**
+     * 在单一内存监视器内校验 Task fence 和可见 head 后安装 Replacement History。
+     */
+    @Override
+    public synchronized boolean install(CompactionRecord record) {
+        Objects.requireNonNull(record, "record 不能为空");
+        AgentTask task = tasks.get(record.taskId());
+        if (task == null || task.attempt() != record.taskAttempt()
+                || !task.threadId().equals(record.threadId())
+                || !task.turnId().equals(record.turnId())
+                || task.status().isTerminal()) {
+            return false;
+        }
+        List<TranscriptEntry> current = listThreadTranscript(record.threadId());
+        long currentHead = current.isEmpty() ? 0 : current.getLast().sequence();
+        if (currentHead != record.visibleHead()) {
+            return false;
+        }
+        CompactionRecord existing = latestCompactions.get(record.threadId());
+        if (existing != null && existing.compactionId().equals(record.compactionId())) {
+            return existing.equals(record);
+        }
+        for (TranscriptEntry entry : transcript) {
+            if (entry.threadId().equals(record.threadId())
+                    && entry.sequence() <= record.compactedThroughSequence()) {
+                compactedTranscriptSequences.add(entry.sequence());
+            }
+        }
+        latestCompactions.put(record.threadId(), record);
+        return true;
+    }
+
+    /** 查询当前 Thread 最新已安装压缩事实。 */
+    @Override
+    public synchronized Optional<CompactionRecord> findLatest(UUID threadId) {
+        return Optional.ofNullable(latestCompactions.get(threadId));
     }
     /**
      * 按照稳定顺序返回符合条件的持久化对象列表。

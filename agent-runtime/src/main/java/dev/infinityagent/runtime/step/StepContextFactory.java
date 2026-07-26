@@ -40,7 +40,13 @@ public final class StepContextFactory {
         Objects.requireNonNull(turn, "turn 不能为空");
         Objects.requireNonNull(persisted, "persisted 不能为空");
         WorldStateSnapshot worldState = worldStateProvider.capture(turn);
-        ToolCatalogSnapshot tools = toolCatalogProvider.capture(turn, worldState);
+        // 延迟工具可能由当前未完成 Step 的 tool_search 激活。恢复原 Step 时必须
+        // 排除这批“下一 Step 生效”的定义，否则会把正常的渐进式发现误判为漂移。
+        ToolCatalogSnapshot tools = toolCatalogProvider.captureForRestore(
+                turn,
+                worldState,
+                persisted.id()
+        );
         if (!persisted.worldStateHash().equals(worldState.hash())
                 || !persisted.toolCatalogHash().equals(tools.hash())
                 || !persisted.workspaceRevision().equals(worldState.workspaceRevision())) {

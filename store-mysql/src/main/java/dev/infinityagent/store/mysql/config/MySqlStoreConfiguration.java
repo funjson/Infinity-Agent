@@ -2,16 +2,20 @@ package dev.infinityagent.store.mysql.config;
 
 import dev.infinityagent.goal.plan.PlanStore;
 import dev.infinityagent.goal.store.GoalStore;
+import dev.infinityagent.memory.spi.MemoryStore;
 import dev.infinityagent.rollout.history.ThreadRollbackStore;
 import dev.infinityagent.rollout.store.RolloutStore;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.tool.ToolActivationStore;
 import dev.infinityagent.store.mysql.repository.MySqlApprovalStore;
 import dev.infinityagent.store.mysql.repository.MySqlAgentStateStore;
 import dev.infinityagent.store.mysql.repository.MySqlEventOutboxStore;
 import dev.infinityagent.store.mysql.repository.MySqlGoalStore;
+import dev.infinityagent.store.mysql.repository.MySqlMemoryStore;
 import dev.infinityagent.store.mysql.repository.MySqlPlanStore;
 import dev.infinityagent.store.mysql.repository.MySqlRolloutStore;
 import dev.infinityagent.store.mysql.repository.MySqlThreadRollbackStore;
+import dev.infinityagent.store.mysql.repository.MySqlToolActivationStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -131,6 +135,42 @@ public class MySqlStoreConfiguration {
             PlatformTransactionManager transactionManager
     ) {
         return new MySqlPlanStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建带阶段一候选租约和阶段二全局租约的长期记忆存储。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return 长期记忆持久化端口
+     */
+    @Bean
+    MemoryStore memoryStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlMemoryStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建 Thread 级延迟工具激活存储。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return 工具激活存储
+     */
+    @Bean
+    ToolActivationStore toolActivationStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlToolActivationStore(
                 jdbcTemplate,
                 new TransactionTemplate(transactionManager)
         );

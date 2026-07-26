@@ -303,7 +303,7 @@ Turn 延续共同约束长任务，而最终事实质量仍需要工具结果和
 本轮没有执行真实模型长时间场景测试；阶段七只能声明实现收口，不能声明与 Codex 产品质量等价。
 详细映射与测试矩阵见 `S7-CODEX-GOAL-MAPPING.md` 和 `S7-ACCEPTANCE.md`。
 
-## 阶段 8：Context Compaction
+## 阶段 8：Context Compaction（实现完成，待场景验收）
 
 ### Codex 对齐目标
 
@@ -314,7 +314,7 @@ Replacement History
 Token Budget
 ```
 
-### 范围
+### 已实现范围
 
 - Token Budget 与触发阈值；
 - 本地和远端压缩适配；
@@ -322,6 +322,10 @@ Token Budget
 - 压缩前后 Replacement History；
 - 压缩失败、重试和回退；
 - 压缩后的模型上下文重建。
+
+实现保持 Codex 的 Step 安全点、完整工具边界、Replacement History 和失败回退语义。
+canonical Rollout 不删除；MySQL 条件安装与可见性投影是 **Infinity 工程适配**。当前
+Remote 模式只保留真实适配端口；没有跨供应商原生 compact 协议时回退 Local，不伪造能力。
 
 ### 验收标准
 
@@ -331,7 +335,10 @@ Token Budget
 - 压缩失败不会损坏原始 Rollout；
 - 长任务可以跨多次压缩继续执行。
 
-## 阶段 9：长期记忆
+本轮未运行真实模型长上下文场景；详细映射与待执行矩阵见
+`S8-CODEX-COMPACTION-MAPPING.md` 和 `S8-ACCEPTANCE.md`。
+
+## 阶段 9：长期记忆（实现完成，待场景验收）
 
 ### Codex 对齐目标
 
@@ -343,7 +350,7 @@ Read Path
 Staleness Verification
 ```
 
-### 范围
+### 已实现范围
 
 - 从已完成 Rollout 提取可复用记忆候选；
 - 串行全局整合和去重；
@@ -351,6 +358,10 @@ Staleness Verification
 - 按任务相关性渐进读取；
 - 过期、冲突和错误记忆的验证与淘汰；
 - 与显式用户输入、项目指令和实时工具结果的优先级边界。
+
+Phase 1 使用候选独立租约和有界后台执行器；Phase 2 使用全局单租约。初始上下文只注入
+紧凑摘要，正文通过 `search_memory/read_memory` 渐进读取。MySQL Summary/Document/Citation
+是多 JVM **Infinity 工程适配**，不是 Codex 原生文件结构的一比一翻译。
 
 ### 验收标准
 
@@ -360,7 +371,10 @@ Staleness Verification
 - 使用记忆时可以追溯来源并重新验证易变事实；
 - 用户当前指令始终高于历史记忆。
 
-## 阶段 10：Tool、Skill、MCP 与上下文扩展
+本轮未运行真实模型和 MySQL 记忆场景；详细映射与待执行矩阵见
+`S9-CODEX-MEMORY-MAPPING.md` 和 `S9-ACCEPTANCE.md`。
+
+## 阶段 10：Tool、Skill、MCP 与上下文扩展（实现完成，待场景验收）
 
 ### Codex 对齐目标
 
@@ -372,7 +386,7 @@ Web Search
 Context Sources
 ```
 
-### 范围
+### 已实现范围
 
 - 大规模工具目录、命名空间和能力过滤；
 - Skill 元数据发现与渐进加载；
@@ -381,6 +395,11 @@ Context Sources
 - 工具选择失败的模型可见反馈；
 - 工具、Skill 和外部上下文统一经过 Policy、预算与审计边界。
 
+工具目录支持 DIRECT/DEFERRED/HIDDEN；`tool_search` 的激活从下一 Step 生效且恢复时保留
+原 Step 目录语义。Skill 只预载元数据；MCP 使用官方 Java SDK 连接 Streamable HTTP Server；
+Web/RAG/知识库只定义真实 Provider SPI，没有配置实现时不注册假工具。Deep Research 属于更上层
+研究编排，不因 Context Source SPI 而宣称已完成。
+
 ### 验收标准
 
 - 模型只看到当前任务有资格使用的工具和 Skill；
@@ -388,6 +407,9 @@ Context Sources
 - MCP、RAG 和 Web 结果不能提升系统权限；
 - 工具不可用、参数错误和协议失败能反馈给模型继续修正；
 - 大规模目录下工具选择具备固定评测集。
+
+本轮已完成生产源码真实编译，但未运行 MCP Server、真实 Web/RAG 或工具选择评测。详细映射与
+待执行矩阵见 `S10-CODEX-EXTENSIONS-MAPPING.md` 和 `S10-ACCEPTANCE.md`。
 
 ## 阶段 11：Git Worktree、交付与多 Agent
 

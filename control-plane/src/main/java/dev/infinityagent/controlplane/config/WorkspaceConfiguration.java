@@ -2,7 +2,10 @@ package dev.infinityagent.controlplane.config;
 
 import dev.infinityagent.controlplane.context.RepositoryWorldStateProvider;
 import dev.infinityagent.controlplane.goal.GoalWorldStateProvider;
+import dev.infinityagent.controlplane.memory.MemoryWorldStateProvider;
+import dev.infinityagent.controlplane.skills.SkillWorldStateProvider;
 import dev.infinityagent.goal.service.GoalService;
+import dev.infinityagent.memory.spi.MemoryStore;
 import dev.infinityagent.controlplane.workspace.StoreBackedThreadWorkspaceResolver;
 import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.runtime.step.WorldStateProvider;
@@ -17,14 +20,20 @@ import dev.infinityagent.workspace.model.ThreadWorkspaceResolver;
 import dev.infinityagent.workspace.model.WorkspaceRegistry;
 import dev.infinityagent.workspace.path.WorkspacePathResolver;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import dev.infinityagent.skills.service.SkillCatalog;
 
 /**
  * 组装阶段四工作区注册、项目指令、文件检索和世界状态上下文。
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(InfinityWorkspaceProperties.class)
+@EnableConfigurationProperties({
+        InfinityWorkspaceProperties.class,
+        InfinityMemoryProperties.class,
+        InfinitySkillProperties.class
+})
 public class WorkspaceConfiguration {
 
     /**
@@ -175,18 +184,39 @@ public class WorkspaceConfiguration {
      * @param workspaceResolver Thread 工作区解析器
      * @param contextService 仓库上下文服务
      * @param goalService Goal 查询服务
+     * @param memoryStore 长期记忆查询投影
+     * @param memoryProperties 长期记忆开关与摘要预算
+     * @param skillCatalogProvider 可选 Skill 元数据目录
      * @return 世界状态提供器
      */
     @Bean
     WorldStateProvider worldStateProvider(
             ThreadWorkspaceResolver workspaceResolver,
             RepositoryContextService contextService,
-            GoalService goalService
+            GoalService goalService,
+            MemoryStore memoryStore,
+            InfinityMemoryProperties memoryProperties,
+            ObjectProvider<SkillCatalog> skillCatalogProvider
     ) {
         WorldStateProvider repository = new RepositoryWorldStateProvider(
                 workspaceResolver,
                 contextService
         );
-        return new GoalWorldStateProvider(repository, goalService);
+        WorldStateProvider withMemory = memoryProperties.isEnabled()
+                ? new MemoryWorldStateProvider(
+                        repository,
+                        memoryStore,
+                        memoryProperties.getSummaryContextCharacters()
+                )
+                : repository;
+        SkillCatalog skillCatalog = skillCatalogProvider.getIfAvailable();
+        WorldStateProvider withSkills = skillCatalog == null
+                ? withMemory
+                : new SkillWorldStateProvider(
+                        withMemory,
+                        skillCatalog
+                );
+        // 当前 Goal 是显式、实时状态，优先级高于历史记忆和 Skill 元数据。
+        return new GoalWorldStateProvider(withSkills, goalService);
     }
 }

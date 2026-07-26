@@ -375,6 +375,13 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 |---|---|
 | `GoalUsageTracker` | 在模型 sampling 完成后接收 Step、Token 用量和耗时；无 Goal 时为空实现。 |
 
+### compaction
+
+| 类 | 职责 |
+|---|---|
+| `ContextCompactionRuntime` | 在 Step 安全点触发压缩；无配置时使用明确的空实现。 |
+| `DefaultContextCompactionRuntime` | 从 Store 构建压缩上下文，调用 `agent-compaction` 并记录不含正文的安全事件。 |
+
 ### model
 
 | 类 | 职责 |
@@ -422,8 +429,14 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `ToolCallRuntime` | 工具账本、身份校验、派发边界、超时、中断、终态 CAS 和结果排序。 |
 | `ToolAuthorizationRuntime` | 在整个批次提交 Future 前完成参数级 Policy、Approval 恢复或模型可见拒绝。 |
 | `ToolExecutionGate` | 使用公平读写锁实现并行安全工具共享执行、排他工具全局屏障。 |
-| `ToolRegistry` | 注册工具并生成稳定目录哈希。 |
+| `ToolRegistry` | 合并内置和外部工具来源，保存完整执行目录，并按 DIRECT/DEFERRED/HIDDEN 生成模型目录快照。 |
 | `ToolBatchResult` | 保存按模型调用顺序排列的工具结果。 |
+| `ToolActivationStore` | 持久化 Thread 级延迟工具激活，并保留首次激活来源 Step。 |
+| `InMemoryToolActivationStore` | 单进程测试使用的并发安全激活存储。 |
+| `ToolCatalogState` | 保存节点当前完整执行器目录并进行稳定文本相关性检索。 |
+| `ToolSearchCodec` | 隔离 `tool_search` 参数和结果 JSON 协议。 |
+| `ToolSearchQuery` | 保存已校验的工具检索文本与结果上限。 |
+| `ToolSearchTool` | 搜索 DEFERRED 工具并使命中定义从下一 Step 起可见。 |
 
 ### recovery、store 与 support
 
@@ -473,6 +486,11 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 18. 模型 delta 只用于观察，不能直接写入 Transcript、创建 Tool Ledger 或触发工具 Handler；只有协议确认完成的输出项才可进入最终批次。
 19. 一次采样必须收到唯一明确 terminal；terminal 前 EOF 不得被当作成功，非正常 terminal 中的工具调用不得执行。
 20. 观察器异常与模型传输异常彼此隔离；观察器失败不得消耗模型重试预算，日志不得包含增量正文。
+21. 自动压缩只允许发生在没有半完成工具批次的 Step 安全点；压缩安装失败时原始可见历史保持不变。
+22. `tool_search` 只激活 DEFERRED 工具且从下一 Step 生效；恢复未完成搜索 Step 时必须排除
+    由该 Step 自身产生的激活记录，避免把正常目录变化误判为漂移。
+23. HIDDEN 工具不能通过搜索暴露；MCP、Skill 和 Context Source 适配器仍必须进入统一
+    Policy、Approval、并行栅栏、账本、超时和取消边界。
 
 Codex 在内存 TurnContext 中直接持有 `ModelInfo` 与 Model Provider，并把 base instructions 作为
 请求顶层指令和 Session 恢复事实。Infinity 为 Java/MySQL 跨进程恢复持久化包含基础指令但无 Provider

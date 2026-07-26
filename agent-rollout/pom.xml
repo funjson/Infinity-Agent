@@ -9,7 +9,7 @@
         <version>0.8.0-SNAPSHOT</version>
     </parent>
     <artifactId>agent-rollout</artifactId>
-    <name>Infinity Agent Rollout</name>
+    <name>Infinity Agent 追加式 Rollout</name>
     <description>定义追加式 Rollout、纯重放、检查点和上下文回滚语义。</description>
     <dependencies>
         <dependency>

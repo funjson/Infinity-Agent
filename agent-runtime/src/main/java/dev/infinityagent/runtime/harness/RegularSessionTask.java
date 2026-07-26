@@ -160,6 +160,11 @@ public final class RegularSessionTask implements SessionTask {
                 );
             }
 
+            // Codex 只在 Turn/Step 安全点执行自动压缩。此时没有工具批次处于半完成
+            // 状态，Replacement History 安装后再捕获 Step 快照，可以保证本次模型
+            // 请求读取到“摘要 + 尾部”的完整新历史，而不会切断工具调用配对。
+            context.compactionRuntime().compactIfNeeded(task, modelInfo, cancellationSignal);
+
             // Step 快照固定本次采样可见的工具目录、Workspace 版本和上下文指纹。
             // 后续写工具会用该快照检测任务漂移，不能直接读取随时变化的全局配置。
             StepContextSnapshot step = context.stepContextFactory().capture(

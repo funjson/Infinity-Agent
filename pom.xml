@@ -23,6 +23,11 @@
         <module>agent-domain</module>
         <module>agent-rollout</module>
         <module>agent-goal</module>
+        <module>agent-compaction</module>
+        <module>agent-memory</module>
+        <module>agent-skills</module>
+        <module>context-source-spi</module>
+        <module>agent-mcp</module>
         <module>model-spi</module>
         <module>tool-spi</module>
         <module>execution-spi</module>
@@ -44,6 +49,8 @@
         <maven.compiler.release>21</maven.compiler.release>
         <!-- 版本必须来自 OpenAI 官方已发布版本，禁止使用尚未进入 Maven Central 的预发布坐标。 -->
         <openai-java.version>4.43.0</openai-java.version>
+        <!-- MCP Java SDK 2.0.0 已由官方发布到 Maven Central，并默认适配 Jackson 3。 -->
+        <mcp-java.version>2.0.0</mcp-java.version>
         <!-- RE2J 是 Infinity Agent 的 Java 正则安全适配，不代表 Codex 原生依赖。 -->
         <re2j.version>1.8</re2j.version>
         <testcontainers.version>2.0.5</testcontainers.version>
@@ -64,6 +71,13 @@
                 <groupId>com.google.re2j</groupId>
                 <artifactId>re2j</artifactId>
                 <version>${re2j.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.modelcontextprotocol.sdk</groupId>
+                <artifactId>mcp-bom</artifactId>
+                <version>${mcp-java.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
             <dependency>
                 <groupId>org.testcontainers</groupId>

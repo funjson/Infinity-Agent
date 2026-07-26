@@ -1,5 +1,6 @@
 package dev.infinityagent.runtime.store;
 
+import dev.infinityagent.compaction.spi.CompactionStore;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.domain.transcript.AgentItem;
@@ -26,7 +27,7 @@ import java.util.UUID;
 /**
  * 定义 Agent Runtime 全部持久化状态和原子状态转移的存储边界。
  */
-public interface AgentStateStore {
+public interface AgentStateStore extends CompactionStore {
 
     /**
      * 创建并持久化绑定指定工作区的 Agent Thread。

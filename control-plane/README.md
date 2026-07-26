@@ -93,6 +93,29 @@ dev.infinityagent.controlplane
 | `GoalWorldStateProvider` | 在仓库世界状态后追加当前 Goal 分区，使目标正文、状态和 revision 进入可恢复 Step 快照。 |
 | `JacksonGoalToolArgumentCodec` | 使用 Jackson 3 严格校验 Goal/Plan 工具参数并编码模型可见结果，不接受未声明字段。 |
 | `WorldStateGoalRevisionFenceResolver` | 从持久化 Step 世界状态恢复模型采样时看到的 goalId/revision，防止晚到工具修改新 Goal。 |
+| `InfinityCompactionProperties` | 绑定自动压缩开关、阈值、保留尾部、模式和重试上限。 |
+| `CompactionConfiguration` | 注册 Token 估算、压缩模型适配器和 Runtime 安全点压缩扩展。 |
+| `LocalModelContextCompactor` | 使用当前 Provider 的普通模型请求生成结构化摘要；不冒充 Codex 远端 compact 协议。 |
+| `InfinityMemoryProperties` | 绑定记忆开关、批量、租约、模型、摘要预算和后台并发上限。 |
+| `MemoryConfiguration` | 注册两阶段 Memory Pipeline、模型适配器、读取工具和后台监控器。 |
+| `BoundedMemoryExecutor` | 在虚拟线程执行器前施加固定许可，限制 Phase 1 同时提取数量。 |
+| `CanonicalRolloutMemorySourceReader` | 从 canonical Rollout 读取有界来源并执行 Secret 脱敏。 |
+| `GatewayMemoryModel` | 通过现有 `ModelGateway` 完成 Phase 1/2 结构化模型调用，不开放工具。 |
+| `MemorySecretRedactor` | 在记忆候选进入模型前移除常见凭证模式。 |
+| `MemoryTaskCompletionListener` | 只把成功根 Task 入队为记忆候选，扩展失败不反转 Task 终态。 |
+| `MemoryPipelineMonitor` | 定时触发有界提取和全局整合，不占用 Runtime Scheduler。 |
+| `MemoryWorldStateProvider` | 仅把紧凑记忆路由摘要作为不可信历史分区注入世界状态。 |
+| `JacksonMemoryToolArgumentCodec` | 严格解析 `search_memory/read_memory` 参数和结果。 |
+| `InfinitySkillProperties` | 绑定 Skill 开关、发现根目录与正文读取预算。 |
+| `SkillConfiguration` | 发现 Skill 元数据并注册显式 `read_skill` 工具。 |
+| `SkillWorldStateProvider` | 只注入 Skill 名称、说明和稳定来源，不预载 `SKILL.md` 正文。 |
+| `JacksonSkillToolCodec` | 严格解析 Skill 读取参数与模型可见结果。 |
+| `JacksonToolSearchCodec` | 编解码大规模延迟工具检索参数和命中元数据。 |
+| `ContextSourceConfiguration` | 把真实 Web/RAG/知识源实现注册为延迟 `AgentToolSource`；无 Provider 时不造假工具。 |
+| `JacksonContextSourceResultCodec` | 编解码 Context Source 查询和带 citation 的不可信结果。 |
+| `InfinityMcpProperties` | 绑定 MCP 服务器地址、凭证环境引用、超时和管理员风险契约。 |
+| `McpConfiguration` | 只为显式启用的服务器建立并初始化 Streamable HTTP MCP Client。 |
+| `JacksonMcpJsonCodec` | 在 MCP Map/Content 与内部 JSON 文本之间转换。 |
 
 ## 5. Spring Boot 4 与 Jackson 3
 

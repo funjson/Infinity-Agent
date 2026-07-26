@@ -34,6 +34,31 @@
         </dependency>
         <dependency>
             <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-compaction</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-memory</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-skills</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>context-source-spi</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-mcp</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
             <artifactId>agent-runtime</artifactId>
             <version>${project.version}</version>
         </dependency>

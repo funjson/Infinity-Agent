@@ -8,7 +8,7 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 
 ```text
 版本：0.8.0-SNAPSHOT
-当前工作分支：阶段 5—7 Runtime 成熟化
+当前工作分支：s6（阶段 8—10 长任务上下文与扩展能力）
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -34,6 +34,11 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 | `agent-domain` | Thread、Turn、Task、Step、Transcript、Tool Ledger | [模块说明](agent-domain/README.md) |
 | `agent-rollout` | canonical Rollout、Replay、Checkpoint 与历史回滚契约 | [模块说明](agent-rollout/README.md) |
 | `agent-goal` | Codex Goal Extension 与 update_plan 的纯 Java 领域实现 | [模块说明](agent-goal/README.md) |
+| `agent-compaction` | Step 安全点上下文压缩、Token 预算和 Replacement History | [模块说明](agent-compaction/README.md) |
+| `agent-memory` | 两阶段长期记忆提取、全局整合和渐进读取 | [模块说明](agent-memory/README.md) |
+| `agent-skills` | Skill 元数据发现与 `SKILL.md` 渐进加载 | [模块说明](agent-skills/README.md) |
+| `context-source-spi` | Web、RAG 和知识源的受控 Context Source 契约 | [模块说明](context-source-spi/README.md) |
+| `agent-mcp` | 官方 MCP Java SDK 客户端与统一 AgentTool 适配 | [模块说明](agent-mcp/README.md) |
 | `model-spi` | Provider 无关模型请求、消息、输出和异常 | [模块说明](model-spi/README.md) |
 | `tool-spi` | 工具定义、副作用、并行性、幂等性和结果 | [模块说明](tool-spi/README.md) |
 | `execution-spi` | 独立执行网关、沙箱配置、进程与补丁协议 | [模块说明](execution-spi/README.md) |
@@ -55,7 +60,8 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 control-plane
   ├── agent-runtime
   ├── model-openai
-  ├── agent-rollout / agent-goal
+  ├── agent-rollout / agent-goal / agent-compaction / agent-memory
+  ├── agent-skills / context-source-spi / agent-mcp
   ├── workspace-core / tools-repository / tools-execution
   ├── execution-spi / policy-engine
   └── store-mysql
@@ -69,6 +75,7 @@ tools-repository / tools-execution
 agent-runtime
   ├── infinity-common-logging
   ├── agent-domain
+  ├── agent-compaction
   ├── model-spi
   ├── tool-spi
   └── policy-engine
@@ -176,6 +183,48 @@ Chat 兼容协议、MySQL 事务和跨进程恢复语义一致，会先拉取到
 阶段七没有自行增加 Definition of Done 引擎、意图识别、语义漂移评分或 Subagent。详细映射见
 [阶段七 Codex Goal 映射](docs/S7-CODEX-GOAL-MAPPING.md)。
 
+## 阶段八能力
+
+阶段八按 Codex 本地/远端 Compaction 的公开职责引入 Step 安全点压缩：
+
+- 在工具批次之外的采样安全点估算当前可见历史 Token；
+- 选择不会拆开 Tool Call/Tool Result 的旧历史前缀，并保留近期尾部；
+- 压缩失败时不修改旧历史，只有摘要完成且 MySQL 条件安装成功后才切换投影；
+- canonical Rollout 永不删除，模型请求读取“最新压缩摘要 + 未压缩尾部”；
+- Local Compactor 使用当前 Provider 生成摘要；Remote 模式只保留真实协议端口，没有统一
+  `/compact` 能力时明确回退 Local，不把 Chat Completions 冒充 Codex 后端压缩。
+
+详细映射见 [阶段八 Codex Compaction 映射](docs/S8-CODEX-COMPACTION-MAPPING.md)。
+
+## 阶段九能力
+
+阶段九按 Codex `memories` 的两阶段流水线增加长期记忆：
+
+- 成功根 Task 只进入候选队列，不直接成为长期事实；
+- Phase 1 以候选租约和固定并发独立提取 canonical Rollout，避免使用公共 ForkJoin 池；
+- Phase 2 以全局单租约串行去重、更新和淘汰记忆；
+- 初始上下文只注入紧凑路由摘要，详细内容通过 `search_memory/read_memory` 渐进读取；
+- 每份记忆带来源引用和 ACTIVE/STALE/RETIRED 状态，易变事实需要重新验证；
+- 用户当前输入、项目规则和实时工具结果优先级始终高于历史记忆。
+
+MySQL Summary/Document/Citation 是多 JVM **Infinity 工程适配**。详细映射见
+[阶段九 Codex Memory 映射](docs/S9-CODEX-MEMORY-MAPPING.md)。
+
+## 阶段十能力
+
+阶段十按 Codex 工具注册、Skills、MCP 和外部上下文的公开分层扩展：
+
+- 工具目录区分 `DIRECT`、`DEFERRED` 和 `HIDDEN`，模型初始只看到必要工具；
+- `tool_search` 使用稳定元数据检索延迟工具，命中定义从下一 Step 起可见；
+- 恢复未完成搜索 Step 时排除该 Step 自己产生的激活，保持原始目录快照；
+- Skill 启动时只暴露名称、说明和稳定来源，模型调用 `read_skill` 后才读取正文；
+- MCP 使用官方 Java SDK 的 Streamable HTTP Client，远端工具继续走统一 Policy、
+  Approval、账本、并行栅栏、超时和取消；
+- Web、RAG、知识库只定义真实 `ContextSource` 接口和 citation 结果；未配置 Provider 时
+  不注册假工具，也不声称已实现 Deep Research 产品编排。
+
+详细映射见 [阶段十 Codex Extensions 映射](docs/S10-CODEX-EXTENSIONS-MAPPING.md)。
+
 ## Runtime 主流程
 
 ```text
@@ -192,6 +241,8 @@ SessionSubmissionLoop.start
                          ↓
                 RegularSessionTask
                          ↓
+          Step 安全点 Compaction（按阈值）
+                         ↓
         StepContextSnapshot → 持久化 WorldState → ModelInvocationRuntime
                          ↓
        Typed Model Stream → 完成项/终态裁决 → ModelStep
@@ -202,6 +253,12 @@ SessionSubmissionLoop.start
               独立 Worker / Docker Sandbox
                          ↓
        按模型调用顺序回填 Tool Result → 下一 Step 或终结
+
+成功根 Task
+   ↓
+Memory Candidate → 有界 Phase 1 → 全局串行 Phase 2
+   ↓
+Summary World State + search_memory/read_memory
 
 显式 STEER：expectedTurnId + 新输入
    ↓

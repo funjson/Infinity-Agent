@@ -1,6 +1,7 @@
 package dev.infinityagent.tool;
 
 import dev.infinityagent.tool.definition.ToolDefinition;
+import dev.infinityagent.tool.catalog.ToolCatalogMetadata;
 import dev.infinityagent.tool.exception.ToolExecutionException;
 import dev.infinityagent.tool.execution.ToolCall;
 import dev.infinityagent.tool.execution.ToolContext;
@@ -14,6 +15,16 @@ public interface AgentTool {
      * 返回向模型公开的不可变参数结构和执行语义。
      */
     ToolDefinition definition();
+
+    /**
+     * 返回模型目录的渐进暴露元数据。
+     *
+     * <p>现有内置工具保持直接暴露。海量外部工具应覆盖为 DEFERRED，避免完整结构
+     * 一次性占满上下文；HIDDEN 只供宿主调用。</p>
+     */
+    default ToolCatalogMetadata catalogMetadata() {
+        return ToolCatalogMetadata.direct();
+    }
 
     /**
      * 在最初向模型公开该工具的同一 Step Context 中执行一次调用。

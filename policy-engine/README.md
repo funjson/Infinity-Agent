@@ -78,6 +78,25 @@ ToolPolicyEngine.evaluate
 
 策略引擎不直接解析任意厂商 JSON。每个工具最了解自身参数语义，应先把不可信参数归一化为精确权限；策略层只对已经校验的授权事实作决定。
 
+### 核心类型
+
+| 类型 | 职责 |
+|---|---|
+| `ApprovalMode` | 定义 UNTRUSTED、ON_REQUEST 和 NEVER 三种审批模式。 |
+| `ToolAuthorizationRequest` | 保存工具解析后的有效风险、副作用、精确权限与审批键。 |
+| `PermissionKind` | 区分文件读取/写入、进程、网络、外部系统和宿主能力。 |
+| `RequestedPermission` | 表示已经规范化且可比较的单项资源权限。 |
+| `AllowDecision` | 表示策略允许跨过授权边界。 |
+| `AskDecision` | 表示必须持久化审批并暂停当前 Task。 |
+| `DenyDecision` | 表示拒绝派发并向模型返回稳定失败。 |
+| `ApprovalRequirement` | 保存 ASK 决策需要展示和绑定的权限事实。 |
+| `ApprovalRequest` | 保存尚未决定的持久化审批请求及 Task attempt fence。 |
+| `ApprovalDecision` | 用户对精确请求作出的批准、拒绝或取消命令。 |
+| `ApprovalOutcome` | 区分 APPROVE、DECLINE 和 CANCEL。 |
+| `ApprovalScope` | 描述授权作用域；当前生产只接受单次 CALL。 |
+| `ApprovalDecisionStatus` | 区分首次决定、幂等重复、冲突和失去 Task fence。 |
+| `ApprovalDecisionResult` | 返回审批写入状态和后续恢复所需的稳定关联。 |
+
 ## 5. 默认策略
 
 `DefaultToolPolicyEngine` 提供三个模式：

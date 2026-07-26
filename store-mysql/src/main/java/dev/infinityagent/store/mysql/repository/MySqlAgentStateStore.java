@@ -1,5 +1,7 @@
 package dev.infinityagent.store.mysql.repository;
 
+import dev.infinityagent.compaction.model.CompactionMode;
+import dev.infinityagent.compaction.model.CompactionRecord;
 import dev.infinityagent.logging.AgentLogContext;
 import dev.infinityagent.logging.InfinityLogger;
 import dev.infinityagent.domain.transcript.AgentItem;
@@ -1550,12 +1552,148 @@ public final class MySqlAgentStateStore implements AgentStateStore {
      */
     @Override
     public List<TranscriptEntry> listThreadTranscript(UUID threadId) {
-        return jdbcTemplate.query(
+        List<TranscriptEntry> visible = new ArrayList<>();
+        findLatest(threadId).ifPresent(compaction -> visible.add(new TranscriptEntry(
+                compaction.compactedThroughSequence(),
+                compaction.compactionId(),
+                compaction.threadId(),
+                compaction.turnId(),
+                compaction.taskId(),
+                null,
+                TranscriptEntryType.CONTEXT,
+                null,
+                null,
+                null,
+                "<context-compaction>\n" + compaction.summary()
+                        + "\n</context-compaction>",
+                compaction.installedAt()
+        )));
+        visible.addAll(jdbcTemplate.query(
                 transcriptSelect()
-                        + " WHERE thread_id = ? AND history_visible = TRUE ORDER BY sequence_no",
+                        + " WHERE thread_id = ? AND history_visible = TRUE"
+                        + " AND compaction_visible = TRUE ORDER BY sequence_no",
                 TRANSCRIPT_MAPPER,
                 threadId.toString()
+        ));
+        return List.copyOf(visible);
+    }
+
+    /**
+     * 在 Thread 和 Task 行锁保护下安装压缩投影，竞争失败时不修改旧历史。
+     */
+    @Override
+    public boolean install(CompactionRecord record) {
+        Objects.requireNonNull(record, "record 不能为空");
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            AgentTask task = lockTask(record.taskId()).orElse(null);
+            if (task == null || task.attempt() != record.taskAttempt()
+                    || !task.threadId().equals(record.threadId())
+                    || !task.turnId().equals(record.turnId())
+                    || task.status().isTerminal()) {
+                return false;
+            }
+            List<Long> heads = jdbcTemplate.query(
+                    """
+                    SELECT sequence_no AS visible_head
+                    FROM agent_transcript
+                    WHERE thread_id = ? AND history_visible = TRUE
+                      AND compaction_visible = TRUE
+                    ORDER BY sequence_no DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    (rs, rowNum) -> rs.getLong("visible_head"),
+                    record.threadId().toString()
+            );
+            long currentHead = heads.isEmpty() ? 0L : heads.getFirst();
+            if (currentHead != record.visibleHead()) {
+                return false;
+            }
+            int inserted = jdbcTemplate.update(
+                    """
+                    INSERT IGNORE INTO agent_context_compaction(
+                        compaction_id, thread_id, turn_id, task_id, task_attempt,
+                        compacted_through_sequence, visible_head, summary,
+                        compaction_mode, installed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    record.compactionId().toString(),
+                    record.threadId().toString(),
+                    record.turnId().toString(),
+                    record.taskId().toString(),
+                    record.taskAttempt(),
+                    record.compactedThroughSequence(),
+                    record.visibleHead(),
+                    record.summary(),
+                    record.mode().name(),
+                    timestamp(record.installedAt())
+            );
+            if (inserted == 0) {
+                return findLatest(record.threadId()).filter(record::equals).isPresent();
+            }
+            jdbcTemplate.update(
+                    """
+                    UPDATE agent_transcript
+                    SET compaction_visible = FALSE
+                    WHERE thread_id = ? AND sequence_no <= ?
+                      AND history_visible = TRUE AND compaction_visible = TRUE
+                    """,
+                    record.threadId().toString(),
+                    record.compactedThroughSequence()
+            );
+            rolloutAppender.appendProjectionRecord(
+                    record.threadId(),
+                    new RolloutRecordDraft(
+                            record.compactionId(),
+                            record.turnId(),
+                            record.taskId(),
+                            null,
+                            null,
+                            record.taskAttempt(),
+                            RolloutRecordType.COMPACTED,
+                            1,
+                            StableRolloutPayload.of(
+                                    "context.compaction",
+                                    1,
+                                    "through=" + record.compactedThroughSequence()
+                                            + "\nhead=" + record.visibleHead()
+                                            + "\nmode=" + record.mode().name()
+                            ),
+                            record.installedAt()
+                    )
+            );
+            return true;
+        }));
+    }
+
+    /** 查询 Thread 最新已安装的 Replacement History。 */
+    @Override
+    public Optional<CompactionRecord> findLatest(UUID threadId) {
+        List<CompactionRecord> records = jdbcTemplate.query(
+                """
+                SELECT compaction_id, thread_id, turn_id, task_id, task_attempt,
+                       compacted_through_sequence, visible_head, summary,
+                       compaction_mode, installed_at
+                FROM agent_context_compaction
+                WHERE thread_id = ?
+                ORDER BY installed_at DESC, compaction_id DESC
+                LIMIT 1
+                """,
+                (rs, rowNum) -> new CompactionRecord(
+                        uuid(rs, "compaction_id"),
+                        uuid(rs, "thread_id"),
+                        uuid(rs, "turn_id"),
+                        uuid(rs, "task_id"),
+                        rs.getInt("task_attempt"),
+                        rs.getLong("compacted_through_sequence"),
+                        rs.getLong("visible_head"),
+                        rs.getString("summary"),
+                        CompactionMode.valueOf(rs.getString("compaction_mode")),
+                        instant(rs, "installed_at")
+                ),
+                threadId.toString()
         );
+        return records.stream().findFirst();
     }
     /**
      * 按照稳定顺序返回符合条件的持久化对象列表。

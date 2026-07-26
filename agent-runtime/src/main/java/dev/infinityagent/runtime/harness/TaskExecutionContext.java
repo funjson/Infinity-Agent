@@ -1,6 +1,7 @@
 package dev.infinityagent.runtime.harness;
 
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.compaction.ContextCompactionRuntime;
 import dev.infinityagent.runtime.goal.GoalUsageTracker;
 import dev.infinityagent.runtime.model.TurnModelSnapshotResolver;
 import dev.infinityagent.runtime.step.StepContextFactory;
@@ -21,6 +22,7 @@ public record TaskExecutionContext(
         ModelInvocationRuntime modelRuntime,
         ToolCallRuntime toolRuntime,
         GoalUsageTracker goalUsageTracker,
+        ContextCompactionRuntime compactionRuntime,
         Clock clock
 ) {
     /**
@@ -34,6 +36,7 @@ public record TaskExecutionContext(
         Objects.requireNonNull(modelRuntime, "modelRuntime must not be null");
         Objects.requireNonNull(toolRuntime, "toolRuntime must not be null");
         Objects.requireNonNull(goalUsageTracker, "goalUsageTracker must not be null");
+        Objects.requireNonNull(compactionRuntime, "compactionRuntime must not be null");
         Objects.requireNonNull(clock, "clock must not be null");
     }
 }

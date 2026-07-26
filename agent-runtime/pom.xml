@@ -24,6 +24,11 @@
         </dependency>
         <dependency>
             <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-compaction</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
             <artifactId>model-spi</artifactId>
             <version>${project.version}</version>
         </dependency>

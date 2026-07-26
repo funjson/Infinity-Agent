@@ -24,6 +24,7 @@ ToolCallRuntime
 ```text
 dev.infinityagent.tool
 ├── AgentTool
+├── catalog       大规模工具目录、暴露和外部来源
 ├── definition    工具能力元数据
 ├── execution     调用、上下文和结果
 └── exception     标准执行异常
@@ -34,6 +35,9 @@ dev.infinityagent.tool
 | 类 | 职责 |
 |---|---|
 | `AgentTool` | 工具定义和执行方法的统一接口。 |
+| `AgentToolSource` | 从 MCP、Context Source 等外部目录加载一组 AgentTool；只负责发现，不绕过 Harness。 |
+| `ToolCatalogMetadata` | 保存命名空间、关键词和暴露策略，供可解释的渐进检索使用。 |
+| `ToolExposure` | 区分直接公开、搜索后公开和仅内部可执行三种目录语义。 |
 | `ToolDefinition` | 保存名称、中文说明、参数 Schema、副作用、风险、并行语义、幂等性和超时。 |
 | `ToolSideEffect` | 描述只读、Runtime 状态写、Workspace 写、进程、网络、外部系统写和宿主修改。 |
 | `ToolRisk` | 提供策略层使用的基础风险等级。 |

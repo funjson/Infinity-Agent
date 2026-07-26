@@ -42,6 +42,8 @@ Runtime、工具模块和 Worker 共同依赖本模块，但本模块不反向�
 - `ExecutionIdentity`：执行幂等键及 Thread、Turn、Task attempt、Step、Tool Call 关联关系；
   `taskAttempt` 来自持久化租约 fence，不表示 HTTP 或工具内部重试次数。
 - `ExecutionKind`：区分结构化进程与补丁执行。
+- `ExecutionRequest`：结构化进程与补丁请求共同实现的封闭执行请求接口。
+- `ExecutionStatus`：区分已接收、运行中、成功、失败、取消和结果未知。
 - `ExecutionControl`：定义协作式中断和强制终止控制动作。
 - `ExecutionFailureKind`：描述参数、沙箱、传输、超时、取消和未知失败语义。
 - `ProcessExecutionRequest`：不经过 Shell 的程序与参数数组。

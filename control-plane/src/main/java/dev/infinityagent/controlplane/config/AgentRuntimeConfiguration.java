@@ -11,6 +11,7 @@ import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
 import dev.infinityagent.runtime.harness.RegularSessionTask;
 import dev.infinityagent.runtime.goal.GoalUsageTracker;
+import dev.infinityagent.runtime.compaction.ContextCompactionRuntime;
 import dev.infinityagent.runtime.scheduler.TaskCompletionListener;
 import dev.infinityagent.runtime.harness.TurnErrorListener;
 import dev.infinityagent.runtime.support.Sleeper;
@@ -18,11 +19,18 @@ import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
 import dev.infinityagent.runtime.tool.ToolAuthorizationRuntime;
 import dev.infinityagent.runtime.tool.ToolRegistry;
+import dev.infinityagent.runtime.tool.ToolActivationStore;
+import dev.infinityagent.runtime.tool.ToolCatalogState;
+import dev.infinityagent.runtime.tool.ToolSearchCodec;
+import dev.infinityagent.runtime.tool.ToolSearchTool;
 import dev.infinityagent.runtime.step.WorldStateProvider;
 import dev.infinityagent.tool.AgentTool;
+import dev.infinityagent.tool.catalog.AgentToolSource;
+import dev.infinityagent.controlplane.tool.JacksonToolSearchCodec;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
 import java.util.List;
@@ -74,8 +82,48 @@ public class AgentRuntimeConfiguration {
      * @return 工具注册表
      */
     @Bean
-    ToolRegistry toolRegistry(List<AgentTool> tools) {
-        return new ToolRegistry(tools);
+    ToolCatalogState toolCatalogState() {
+        return new ToolCatalogState();
+    }
+
+    /**
+     * 创建 tool_search 的严格 JSON 编解码器。
+     */
+    @Bean
+    ToolSearchCodec toolSearchCodec(JsonMapper jsonMapper) {
+        return new JacksonToolSearchCodec(jsonMapper);
+    }
+
+    /**
+     * 注册始终直接可见的渐进工具搜索入口。
+     */
+    @Bean
+    AgentTool toolSearchTool(
+            ToolCatalogState catalogState,
+            ToolActivationStore activationStore,
+            ToolSearchCodec codec,
+            Clock clock
+    ) {
+        return new ToolSearchTool(catalogState, activationStore, codec, clock);
+    }
+
+    /**
+     * 汇总内置工具和外部工具来源，并按 Thread 激活状态生成模型可见目录。
+     *
+     * @param tools Spring 容器中的内置工具集合
+     * @param sources MCP 等外部工具来源
+     * @param activationStore Thread 工具激活存储
+     * @param catalogState 可搜索目录快照
+     * @return 工具注册表
+     */
+    @Bean
+    ToolRegistry toolRegistry(
+            List<AgentTool> tools,
+            List<AgentToolSource> sources,
+            ToolActivationStore activationStore,
+            ToolCatalogState catalogState
+    ) {
+        return new ToolRegistry(tools, sources, activationStore, catalogState);
     }
 
     /**
@@ -168,6 +216,7 @@ public class AgentRuntimeConfiguration {
             ToolCallRuntime toolCallRuntime,
             GoalUsageTracker goalUsageTracker,
             TurnErrorListener turnErrorListener,
+            ContextCompactionRuntime compactionRuntime,
             Clock clock
     ) {
         return new AgentHarness(
@@ -178,6 +227,7 @@ public class AgentRuntimeConfiguration {
                 toolCallRuntime,
                 goalUsageTracker,
                 turnErrorListener,
+                compactionRuntime,
                 clock,
                 List.of(new RegularSessionTask())
         );
@@ -190,7 +240,7 @@ public class AgentRuntimeConfiguration {
      * @param agentHarness Agent 生命周期外壳
      * @param clock 统一时钟
      * @param config Harness 配置
-     * @param completionListener Thread Idle 生命周期扩展
+     * @param completionListeners Thread Idle 生命周期扩展集合
      * @return Agent 任务调度器
      */
     @Bean
@@ -199,14 +249,14 @@ public class AgentRuntimeConfiguration {
             AgentHarness agentHarness,
             Clock clock,
             AgentHarnessConfig config,
-            TaskCompletionListener completionListener
+            List<TaskCompletionListener> completionListeners
     ) {
         return new AgentTaskScheduler(
                 stateStore,
                 agentHarness,
                 clock,
                 config,
-                completionListener
+                TaskCompletionListener.compose(completionListeners)
         );
     }
 

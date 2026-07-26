@@ -51,6 +51,8 @@ dev.infinityagent.store.mysql
 | `MySqlThreadRollbackStore` | 原子追加 Rollback Marker、隐藏回滚 Transcript，并写入安全 `HISTORY_ROLLED_BACK` Item 与 Outbox。 |
 | `MySqlEventOutboxStore` | 认领并确认事务提交后的客户端安全事件。 |
 | `OutboxEvent` | 保存已提交客户端 Item 的唤醒游标、投递状态和认领信息，不包含 canonical 载荷。 |
+| `MySqlMemoryStore` | 实现记忆候选租约、全局整合租约、摘要、文档、引用和渐进读取投影。 |
+| `MySqlToolActivationStore` | 保存 Thread 延迟工具激活及首次来源 Step，支持未完成搜索 Step 的一致恢复。 |
 
 ## 5. 数据表
 
@@ -72,6 +74,13 @@ dev.infinityagent.store.mysql
 | `agent_thread_goal` | 每个 Thread 当前唯一 Goal、状态、预算、累计用量和最后 Rollout sequence。 |
 | `agent_task_plan` | 每个 Task 最近完整 Plan header 和最后 Rollout sequence。 |
 | `agent_task_plan_item` | 当前 Plan 的有序完整步骤列表。 |
+| `agent_context_compaction` | 已安装压缩记录、被替换可见范围、摘要及安装 attempt。 |
+| `agent_memory_candidate` | Rollout 记忆候选、Phase 1 租约、尝试次数和结构化提取。 |
+| `agent_memory_consolidation_lease` | Phase 2 全局单租约。 |
+| `agent_memory_summary` | 初始上下文使用的紧凑记忆路由摘要。 |
+| `agent_memory_document` | 可渐进搜索/读取的 ACTIVE、STALE 或 RETIRED 记忆。 |
+| `agent_memory_citation` | 记忆文档的有序来源引用。 |
+| `agent_tool_activation` | Thread 已激活 DEFERRED 工具及首次来源 Step。 |
 
 ## 6. 事务与并发约束
 
@@ -156,6 +165,10 @@ dev.infinityagent.store.mysql
   continuation 等内部上下文轮次；历史数据按 `USER` 保持兼容。
 - `V15__classify_queued_input_source.sql`：为持久化输入队列增加 `input_kind`，确保内部 Goal
   Steer 恢复后不会被错误重放为用户消息。
+- `V16__create_context_compaction.sql`：保存 Replacement History 安装事实和可见历史投影边界。
+- `V17__create_agent_memory.sql`：增加两阶段候选、全局整合租约、摘要、记忆文档和来源引用。
+- `V18__create_tool_activation.sql`：增加 Thread 延迟工具激活和首次来源 Step，保证恢复原
+  `tool_search` Step 时可以排除下一 Step 才生效的目录变化。
 
 
 世界状态只在真实 Step 开始后捕获，并在模型请求发出前与 Step 一起写入；最近已完成步骤查询用于下一 Step 的差异注入。恢复未完成 Step 时以该 Step 已持久化的哈希、Workspace 修订和工具目录校验当前环境，不能回退到 Task 创建时的旧观察。分区正文使用 `LONGTEXT` 保真，Section ID 与顺序通过唯一键和主键约束。

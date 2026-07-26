@@ -5,24 +5,58 @@ import dev.infinityagent.runtime.step.ToolCatalogSnapshot;
 import dev.infinityagent.runtime.step.TurnContextSnapshot;
 import dev.infinityagent.runtime.step.WorldStateSnapshot;
 import dev.infinityagent.tool.AgentTool;
+import dev.infinityagent.tool.catalog.AgentToolSource;
+import dev.infinityagent.tool.catalog.ToolExposure;
 
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.List;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * 注册工具并生成模型公开与 Runtime 执行共用的目录快照。
  */
 public final class ToolRegistry implements ToolCatalogProvider {
     private final Map<String, AgentTool> tools;
+    private final ToolActivationStore activationStore;
+    private final ToolCatalogState catalogState;
     /**
      * 注册工具、拒绝重名定义，并生成模型展示与 Runtime 执行共用的稳定目录。
      */
     public ToolRegistry(Collection<? extends AgentTool> tools) {
+        this(
+                tools,
+                List.of(),
+                new InMemoryToolActivationStore(),
+                new ToolCatalogState()
+        );
+    }
+
+    /**
+     * 注册内置与外部来源工具，并固定执行目录和暴露策略。
+     */
+    public ToolRegistry(
+            Collection<? extends AgentTool> tools,
+            Collection<? extends AgentToolSource> sources,
+            ToolActivationStore activationStore,
+            ToolCatalogState catalogState
+    ) {
         Objects.requireNonNull(tools, "tools must not be null");
+        Objects.requireNonNull(sources, "sources 不能为空");
+        this.activationStore = Objects.requireNonNull(
+                activationStore,
+                "activationStore 不能为空"
+        );
+        this.catalogState = Objects.requireNonNull(catalogState, "catalogState 不能为空");
         Map<String, AgentTool> byName = new LinkedHashMap<>();
-        tools.stream()
+        List<AgentTool> discovered = new java.util.ArrayList<>(tools);
+        for (AgentToolSource source : sources) {
+            discovered.addAll(source.loadTools());
+        }
+        discovered.stream()
                 .sorted((left, right) -> left.definition().name().compareTo(right.definition().name()))
                 .forEach(tool -> {
                     AgentTool previous = byName.put(tool.definition().name(), tool);
@@ -33,6 +67,7 @@ public final class ToolRegistry implements ToolCatalogProvider {
                     }
                 });
         this.tools = Map.copyOf(byName);
+        this.catalogState.replace(this.tools);
     }
     /**
      * 捕获一次模型采样使用的不可变上下文快照。
@@ -44,6 +79,40 @@ public final class ToolRegistry implements ToolCatalogProvider {
     ) {
         Objects.requireNonNull(turnContext, "turnContext must not be null");
         Objects.requireNonNull(worldState, "worldState must not be null");
-        return new ToolCatalogSnapshot(tools);
+        return snapshot(activationStore.listActivated(turnContext.threadId()));
+    }
+
+    /**
+     * 恢复未完成 Step 时排除由该 Step 自身首次产生的延迟工具激活。
+     */
+    @Override
+    public ToolCatalogSnapshot captureForRestore(
+            TurnContextSnapshot turnContext,
+            WorldStateSnapshot worldState,
+            java.util.UUID restoringStepId
+    ) {
+        Objects.requireNonNull(turnContext, "turnContext 不能为空");
+        Objects.requireNonNull(worldState, "worldState 不能为空");
+        Objects.requireNonNull(restoringStepId, "restoringStepId 不能为空");
+        return snapshot(activationStore.listActivatedExcept(
+                turnContext.threadId(),
+                restoringStepId
+        ));
+    }
+
+    /**
+     * 根据已激活名称构建包含完整执行器、但只公开直接与已激活工具的目录。
+     */
+    private ToolCatalogSnapshot snapshot(Set<String> activated) {
+        Set<String> exposed = new LinkedHashSet<>();
+        for (AgentTool tool : tools.values()) {
+            ToolExposure exposure = tool.catalogMetadata().exposure();
+            if (exposure == ToolExposure.DIRECT
+                    || exposure == ToolExposure.DEFERRED
+                    && activated.contains(tool.definition().name())) {
+                exposed.add(tool.definition().name());
+            }
+        }
+        return new ToolCatalogSnapshot(tools, exposed);
     }
 }
