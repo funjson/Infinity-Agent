@@ -29,6 +29,7 @@
         <module>context-source-spi</module>
         <module>agent-mcp</module>
         <module>agent-collaboration</module>
+        <module>app-server</module>
         <module>production-governance</module>
         <module>model-spi</module>
         <module>tool-spi</module>
@@ -123,7 +124,7 @@
                                 </requireJavaVersion>
                                 <!-- Maven Wrapper 固定为 3.9.16，本规则同时阻止过旧的系统 Maven。 -->
                                 <requireMavenVersion>
-                                    <version>[3.9.6,)</version>
+                                    <version>[3.8.5,)</version>
                                 </requireMavenVersion>
                                 <banDuplicatePomDependencyVersions/>
                                 <dependencyConvergence/>

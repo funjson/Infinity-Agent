@@ -6,6 +6,7 @@ import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.domain.transcript.AgentItem;
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
+import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.domain.tenant.TenantRef;
@@ -154,6 +155,16 @@ public class AgentFacade {
         requireTenant(thread);
         return thread;
     }
+
+    /**
+     * 返回当前租户最近活动的有界 Thread 集合。
+     *
+     * @param limit 最大返回数量
+     * @return 最近 Thread
+     */
+    public List<AgentThread> listThreads(int limit) {
+        return stateStore.listThreads(TenantContext.current(), limit);
+    }
     /**
      * 查询 Agent Task，不存在时抛出业务异常。
      */
@@ -170,6 +181,46 @@ public class AgentFacade {
     public List<AgentItem> listItems(UUID threadId) {
         getThread(threadId);
         return stateStore.listItems(threadId);
+    }
+
+    /**
+     * 返回授权 Thread 最近的 Turn。
+     *
+     * @param threadId Thread 标识
+     * @param limit 最大返回数量
+     * @return 从旧到新排列的 Turn
+     */
+    public List<AgentTurn> listTurns(UUID threadId, int limit) {
+        getThread(threadId);
+        return stateStore.listTurns(threadId, limit);
+    }
+
+    /**
+     * 从指定排他游标之后读取有界 Item 页面。
+     *
+     * @param threadId Thread 标识
+     * @param afterExclusive 排他 sequence 游标
+     * @param limit 最大返回数量
+     * @return 按 sequence 升序排列的 Item
+     */
+    public List<AgentItem> listItemsAfter(UUID threadId, long afterExclusive, int limit) {
+        getThread(threadId);
+        if (afterExclusive < 0 || limit < 1 || limit > 500) {
+            throw new IllegalArgumentException("Item 游标或页大小不合法");
+        }
+        return stateStore.listItemsAfter(threadId, afterExclusive, limit);
+    }
+
+    /**
+     * 返回授权 Thread 最近的有界 Item。
+     *
+     * @param threadId Thread 标识
+     * @param limit 最大返回数量
+     * @return 最近 Item
+     */
+    public List<AgentItem> listRecentItems(UUID threadId, int limit) {
+        getThread(threadId);
+        return stateStore.listRecentItems(threadId, limit);
     }
     /**
      * 向指定 Thread 提交用户输入并启动新的 Turn。
@@ -238,6 +289,24 @@ public class AgentFacade {
     public boolean interruptTask(UUID taskId) {
         getTask(taskId);
         return agentRuntime.interruptTask(taskId);
+    }
+
+    /**
+     * 使用 Thread 与 Turn 双围栏中断当前活动任务。
+     *
+     * <p>客户端不能只凭一个可能过期的 Task ID 中断后台工作；活动任务必须同时属于目标 Thread
+     * 和客户端最后观察到的 Turn。</p>
+     */
+    public boolean interruptTurn(UUID threadId, UUID expectedTurnId) {
+        getThread(threadId);
+        AgentTask active = stateStore.findActiveTaskForThread(threadId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "当前 Thread 没有可中断的活动任务"
+                ));
+        if (!active.turnId().equals(expectedTurnId)) {
+            throw new IllegalStateException("客户端 Turn 已经过期");
+        }
+        return agentRuntime.interruptTask(active.id());
     }
     /**
      * 扫描租约失效的任务，并执行恢复或人工对账决策。

@@ -475,6 +475,10 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 
 ## 6. 核心不变量
 
+- `AgentStateStore` 提供有界的 Thread、Turn 和最近 Item 读取端口，供 App Server 重建
+  客户端视图。这些端口只读取已提交事实，不参与 Submission、Scheduler 或 Harness 状态迁移，
+  也不能被客户端用来直接修改 Runtime 聚合。
+
 1. 一个 Thread 同时只有一个活动 Task。
 2. Task 创建不得预捕获世界状态；每个真实采样 Step 只捕获一份工具目录和世界状态快照，并在模型请求前持久化。
 3. 工具执行前必须先持久化 `PLANNED`，派发时 CAS 为 `RUNNING`。

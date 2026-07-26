@@ -6,6 +6,10 @@
 
 它不直接执行模型生成的 Shell 命令，也不实现 Runtime 状态机；所有执行逻辑必须通过 `agent-runtime`。
 
+Spring Boot 4 已把 Flyway 自动配置拆分到 `spring-boot-starter-flyway`。控制面显式依赖该
+Starter 与 `flyway-mysql`，确保 App Server 或 HTTP 模式首次连接空库时先执行全部 Migration，
+再启动 Runtime Recovery、Outbox 和客户端请求处理；仅引入 `flyway-core` 不会注册自动迁移。
+
 ## 2. 架构位置
 
 ```text
@@ -36,6 +40,7 @@ dev.infinityagent.controlplane
 ├── api           REST 控制器和异常映射
 ├── api.error     稳定业务异常
 ├── application   应用服务边界
+├── appserver     App Server 后端适配、事件桥接与 stdio 生命周期
 ├── bootstrap     启动与周期恢复
 ├── config        Spring Bean 和配置属性
 ├── context       仓库世界状态适配
@@ -82,9 +87,14 @@ dev.infinityagent.controlplane
 | `DurableEventStreamService` | 从持久化 Agent Item 游标先回放、后轮询，只发送客户端安全投影。 |
 | `OutboxDeliveryMonitor` | 把 MySQL Outbox 提交事实转换为本 JVM SSE 唤醒通知。 |
 | `EventStreamConfiguration` | 注册 SSE 服务和 Outbox 后台分发器。 |
+| `ThreadEventSignal` | 统一 Outbox 对 SSE 与 App Server 的提交后唤醒端口，不携带事件正文。 |
+| `AppServerConfiguration` | 在显式启用时组装 App Server 后端、事件桥和 stdio Runtime。 |
+| `ControlPlaneAppServerBackend` | 把协议请求映射到 `AgentFacade` 与 `ApprovalApplicationService`，不复制 Runtime 状态机。 |
+| `AppServerEventBridge` | 把已提交 Item 唤醒与模型文本 delta 转发给当前连接；连接外不缓存正文。 |
+| `AppServerRuntime` | 在 Spring 生命周期中阻塞运行单个 stdio 会话，并在 EOF 或关闭时释放资源。 |
 | `GoalConfiguration` | 注册 Goal/Plan 服务、四个模型工具、revision fence、usage tracker、Turn Error Listener 与 continuation。 |
 | `GoalController` | 提供显式 Goal 创建、查询、带 fence 的部分更新、清除和 Task Plan 查询。 |
-| `GoalContinuationCoordinator` | objective 更新时 Steer 活动 Turn，并在 Thread Idle 时通过正常 START 继续 ACTIVE Goal。 |
+| `GoalContinuationCoordinator` | objective 更新时 Steer 活动 Turn，并作为唯一 `TaskCompletionListener` 在 Thread Idle 时通过正常 START 继续 ACTIVE Goal；不再为同一实例创建重复监听 Bean。 |
 | `GoalContextFragments` | 生成标记为 INTERNAL_CONTEXT 且携带 goalId/revision 的 Goal 上下文片段。 |
 | `GoalExceptionHandler` | 把 Goal 不存在、revision 冲突和 Plan 冲突映射为稳定 HTTP 错误。 |
 | `GoalUsageTrackerAdapter` | 按 Step 采样时的 Goal fence 记录模型用量，并在预算到达后向当前 Turn 写入确定性的内部上下文。 |
@@ -130,6 +140,24 @@ import tools.jackson.databind.json.JsonMapper;
 Boot 3 时代的 `com.fasterxml.jackson.databind.ObjectMapper`。
 
 控制面使用 `@Service`、`@Configuration`、`@Bean` 和 `@RestController` 表达 Spring 组件职责。
+
+## App Server 本地模式
+
+Windows 客户端以以下参数启动同一个控制面可执行 Jar：
+
+```text
+--infinity.app-server.enabled=true
+--spring.main.web-application-type=none
+--spring.main.banner-mode=off
+```
+
+该模式占用 stdin/stdout 运行 JSONL，并使用 `logback-app-server.xml` 把日志固定到 stderr。
+`AppServerRuntime` 阻塞读取协议；现有 Runtime Scheduler 继续执行长任务，不创建第二套业务
+执行器。EOF 或 shutdown 后关闭 Spring 容器，数据库连接池、Outbox、治理监视器和 Runtime
+资源都通过原生命周期释放。
+
+App Server 当前是本机单租户 stdio 边界，不能直接暴露到网络，也不能在可信认证网关之外
+使用租户 Header。
 
 ## 阶段 11：Subagent 与 Review
 

@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 把事务 Outbox 至少一次投递到本 JVM 的持久化 SSE 唤醒通道。
+ * 把事务 Outbox 至少一次投递到本 JVM 的客户端事件唤醒通道。
  *
  * <p>客户端仍从数据库按游标读取 Item，因此重复通知安全；先通知后崩溃会由超时认领
  * 重试，先提交后尚未通知也会由 SSE 定时轮询补齐。MySQL Outbox 是 Infinity 多 JVM
@@ -31,7 +31,7 @@ public final class OutboxDeliveryMonitor implements AutoCloseable {
     private static final Duration RETRY_DELAY = Duration.ofSeconds(1);
 
     private final MySqlEventOutboxStore outboxStore;
-    private final DurableEventStreamService eventStreamService;
+    private final List<ThreadEventSignal> eventSignals;
     private final Clock clock;
     private final String owner = "outbox-" + UUID.randomUUID();
     private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(
@@ -43,19 +43,19 @@ public final class OutboxDeliveryMonitor implements AutoCloseable {
      * 创建并启动 Outbox 分发器。
      *
      * @param outboxStore Outbox 认领端口
-     * @param eventStreamService 本地 SSE 唤醒通道
+     * @param eventSignals 本地 SSE 与 App Server 唤醒通道
      * @param clock 统一时钟
      */
     public OutboxDeliveryMonitor(
             MySqlEventOutboxStore outboxStore,
-            DurableEventStreamService eventStreamService,
+            List<ThreadEventSignal> eventSignals,
             Clock clock
     ) {
         this.outboxStore = Objects.requireNonNull(outboxStore, "outboxStore must not be null");
-        this.eventStreamService = Objects.requireNonNull(
-                eventStreamService,
-                "eventStreamService must not be null"
-        );
+        this.eventSignals = List.copyOf(Objects.requireNonNull(
+                eventSignals,
+                "eventSignals must not be null"
+        ));
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         executor.scheduleWithFixedDelay(this::deliverSafely, 0, 250, TimeUnit.MILLISECONDS);
     }
@@ -86,7 +86,23 @@ public final class OutboxDeliveryMonitor implements AutoCloseable {
         );
         for (OutboxEvent event : events) {
             try {
-                eventStreamService.signal(event.threadId());
+                RuntimeException firstFailure = null;
+                // 一个慢客户端不能阻止同 JVM 的其他客户端通道收到唤醒。任一通道失败时仍保留
+                // Outbox 重试；所有通道都按持久化游标读取，因此重试产生的重复唤醒是安全的。
+                for (ThreadEventSignal eventSignal : eventSignals) {
+                    try {
+                        eventSignal.signal(event.threadId());
+                    } catch (RuntimeException signalFailure) {
+                        if (firstFailure == null) {
+                            firstFailure = signalFailure;
+                        } else {
+                            firstFailure.addSuppressed(signalFailure);
+                        }
+                    }
+                }
+                if (firstFailure != null) {
+                    throw new IllegalStateException("客户端事件通道唤醒失败", firstFailure);
+                }
                 outboxStore.markPublished(event.eventId(), owner, clock.instant());
             } catch (RuntimeException failure) {
                 outboxStore.releaseForRetry(

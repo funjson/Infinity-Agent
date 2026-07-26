@@ -23,19 +23,19 @@ public class EventStreamConfiguration {
     }
 
     /**
-     * 创建把事务 Outbox 投递到本地 SSE 唤醒通道的后台监视器。
+     * 创建把事务 Outbox 投递到本地客户端事件通道的后台监视器。
      *
      * @param outboxStore MySQL Outbox 存储
-     * @param eventStreamService SSE 服务
+     * @param eventSignals SSE 与 App Server 唤醒通道
      * @param clock 统一时钟
      * @return 可随 Spring 容器关闭的 Outbox 分发器
      */
     @Bean(destroyMethod = "close")
     OutboxDeliveryMonitor outboxDeliveryMonitor(
             MySqlEventOutboxStore outboxStore,
-            DurableEventStreamService eventStreamService,
+            java.util.List<ThreadEventSignal> eventSignals,
             Clock clock
     ) {
-        return new OutboxDeliveryMonitor(outboxStore, eventStreamService, clock);
+        return new OutboxDeliveryMonitor(outboxStore, eventSignals, clock);
     }
 }

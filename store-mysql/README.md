@@ -40,7 +40,7 @@ dev.infinityagent.store.mysql
 | 类 | 职责 |
 |---|---|
 | `MySqlStoreConfiguration` | 通过 Spring JDBC 和事务管理器注册 MySQL 状态存储 Bean。 |
-| `MySqlAgentStateStore` | 实现 Thread、Turn、Task、Step、Transcript、Item、ToolExecution、Lease 和 QueuedInput 的全部读写及 CAS。 |
+| `MySqlAgentStateStore` | 实现 Thread、Turn、Task、Step、Transcript、Item、ToolExecution、Lease 和 QueuedInput 的全部读写及 CAS，并提供带租户和数量上限的客户端历史查询。 |
 | `MySqlCollaborationStore` | 使用根树行锁保存 Subagent 节点、执行许可和幂等 Mailbox。 |
 | `MySqlGovernanceStore` | 使用租户行锁保存 Task 配额、用量、Eval、发布状态和安全审计。 |
 | `MySqlRolloutStore` | 提供 canonical Rollout 查询、普通追加和 Replay checkpoint 端口；分页使用同一事务捕获 head，并以 `sequence <= head` 限定页面。 |
@@ -110,6 +110,8 @@ dev.infinityagent.store.mysql
 - Step 世界状态快照首次写入后不可变；相同快照可幂等重放，不同内容或关联必须失败。
 - Task 创建不读取世界状态；只有 `agent_step.workspace_revision` 与其 `agent_context_snapshot` 是模型实际采样使用的动态环境事实。
 - 所有时间使用 UTC `Instant`。
+- App Server 使用的 Thread、Turn 与最近 Item 查询始终带显式数量上限；Thread 列表在 SQL
+  层按 `tenant_id` 过滤，不能先读取其他租户数据再在应用层裁剪。
 - Goal 创建、模型状态更新、控制面部分更新、使用量记账和清除采用 `Thread → Goal` 锁顺序；事件追加、Thread
   Rollout head 与 `agent_thread_goal` 投影必须在同一事务提交。
 - Goal 状态更新与清除使用 `goalId + revision` fencing；完成 Goal 替换后，旧 goalId 的晚到

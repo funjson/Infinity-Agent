@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Infinity 控制面适配。该服务只发送已经脱敏的 Agent Item，不暴露 canonical Rollout、
  * Transcript 正文或模型 delta。断线后客户端使用最后确认的 Item sequence 继续读取。</p>
  */
-public final class DurableEventStreamService implements AutoCloseable {
+public final class DurableEventStreamService implements ThreadEventSignal, AutoCloseable {
     private static final InfinityLogger LOGGER = InfinityLogger.getLogger(
             DurableEventStreamService.class
     );
@@ -75,6 +75,7 @@ public final class DurableEventStreamService implements AutoCloseable {
      *
      * @param threadId 已有新持久化 Item 的 Thread
      */
+    @Override
     public void signal(UUID threadId) {
         Object monitor = threadSignals.computeIfAbsent(
                 Objects.requireNonNull(threadId, "threadId must not be null"),

@@ -3,6 +3,7 @@ package dev.infinityagent.controlplane.config;
 import dev.infinityagent.controlplane.bootstrap.RuntimeRecoveryMonitor;
 import dev.infinityagent.model.ModelGateway;
 import dev.infinityagent.model.info.ModelInfoCatalog;
+import dev.infinityagent.model.stream.ModelStreamObserver;
 import dev.infinityagent.runtime.harness.AgentHarness;
 import dev.infinityagent.runtime.config.AgentHarnessConfig;
 import dev.infinityagent.runtime.api.AgentRuntime;
@@ -152,6 +153,8 @@ public class AgentRuntimeConfiguration {
      * @param clock 统一时钟
      * @param config Harness 配置
      * @param usageListeners 模型用量旁路观察器
+     * @param streamObservers 模型流式事件的有界旁路观察器
+     * @param telemetry Runtime 模型调用遥测
      * @return 模型调用运行时
      */
     @Bean
@@ -161,8 +164,13 @@ public class AgentRuntimeConfiguration {
             Clock clock,
             AgentHarnessConfig config,
             List<ModelUsageListener> usageListeners,
+            List<ModelStreamObserver> streamObservers,
             RuntimeTelemetry telemetry
     ) {
+        ModelStreamObserver streamObserver = ModelStreamObserver.NONE;
+        for (ModelStreamObserver observer : streamObservers) {
+            streamObserver = streamObserver.andThen(observer);
+        }
         return new ModelInvocationRuntime(
                 modelGateway,
                 stateStore,
@@ -171,7 +179,7 @@ public class AgentRuntimeConfiguration {
                 config.retryInitialDelay(),
                 config.retryMaximumDelay(),
                 Sleeper.system(),
-                dev.infinityagent.model.stream.ModelStreamObserver.NONE,
+                streamObserver,
                 ModelUsageListener.compose(usageListeners),
                 telemetry
         );

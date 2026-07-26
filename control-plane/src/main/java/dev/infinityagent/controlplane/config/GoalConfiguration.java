@@ -17,7 +17,6 @@ import dev.infinityagent.goal.tool.UpdateGoalTool;
 import dev.infinityagent.goal.tool.UpdatePlanTool;
 import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.goal.GoalUsageTracker;
-import dev.infinityagent.runtime.scheduler.TaskCompletionListener;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.tool.AgentTool;
 import org.springframework.beans.factory.ObjectProvider;
@@ -120,17 +119,6 @@ public class GoalConfiguration {
                 turnErrorReconciler,
                 runtimeProvider
         );
-    }
-
-    /**
-     * 把 Goal continuation 注册为调度器 Thread Idle 扩展。
-     *
-     * @param coordinator Goal continuation 协调器
-     * @return Task 完成监听器
-     */
-    @Bean
-    TaskCompletionListener goalTaskCompletionListener(GoalContinuationCoordinator coordinator) {
-        return coordinator;
     }
 
     /**

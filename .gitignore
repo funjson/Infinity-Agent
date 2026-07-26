@@ -8,3 +8,12 @@ target/
 .infinity-agent/
 
 .build/
+
+# Windows 客户端依赖、编译结果和安装包只能由锁文件与源码重建。
+client-windows/node_modules/
+client-windows/**/node_modules/
+client-windows/dist/
+client-windows/dist-electron/
+client-windows/dist-renderer/
+client-windows/*.tsbuildinfo
+client-windows/runtime/windows-x64/

@@ -1,6 +1,7 @@
 package dev.infinityagent.controlplane;
 
 import dev.infinityagent.model.ModelGateway;
+import dev.infinityagent.goal.store.GoalStore;
 import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,10 @@ final class SpringBootApplicationContextTest {
     /** 使用测试替身隔离数据库外部依赖，其他生产配置保持真实装配。 */
     @MockitoBean
     private AgentStateStore stateStore;
+
+    /** 阻止启动恢复扫描访问外部 MySQL，Goal 领域装配仍使用正式实现。 */
+    @MockitoBean
+    private GoalStore goalStore;
 
     /** Spring Boot 创建的完整应用上下文。 */
     @Autowired

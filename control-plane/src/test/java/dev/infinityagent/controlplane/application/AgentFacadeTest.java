@@ -5,21 +5,27 @@ import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.domain.tenant.TenantRef;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.model.info.ModelInfo;
 import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.api.RunTurnCommand;
+import dev.infinityagent.runtime.scheduler.TaskHandle;
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.runtime.submission.SubmissionDisposition;
+import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -81,6 +87,7 @@ class AgentFacadeTest {
         when(fixture.workspaceBindingService.bind("workspace", ".")).thenReturn(workspaceRef);
         when(fixture.stateStore.createThread(
                 any(UUID.class),
+                any(TenantRef.class),
                 any(ModelRef.class),
                 any(WorkspaceRef.class),
                 any(Instant.class)
@@ -103,6 +110,7 @@ class AgentFacadeTest {
         order.verify(fixture.workspaceBindingService).bind("workspace", ".");
         order.verify(fixture.stateStore).createThread(
                 any(UUID.class),
+                any(TenantRef.class),
                 any(ModelRef.class),
                 any(WorkspaceRef.class),
                 any(Instant.class)
@@ -156,18 +164,39 @@ class AgentFacadeTest {
     }
 
     /**
-     * 合法输入只交给 Runtime 命令边界校验 Thread，Facade 不应执行重复状态读取。
+     * 合法输入由 Facade 完成租户与治理校验，Runtime 继续负责活动 Turn 状态裁决。
      */
     @Test
-    void 合法提交不会在Facade重复查询Thread() {
+    void 合法提交完成租户授权后交给Runtime() {
         Fixture fixture = new Fixture();
         UUID threadId = UUID.randomUUID();
-        RunTurnCommand command = new RunTurnCommand(threadId, "继续分析 Runtime");
+        ModelRef modelRef = new ModelRef("deepseek", "deepseek-chat");
+        AgentThread thread = AgentThread.create(
+                threadId,
+                modelRef,
+                WorkspaceRef.defaultRef(),
+                fixture.clock.instant()
+        );
+        when(fixture.stateStore.findThread(threadId)).thenReturn(Optional.of(thread));
+        when(fixture.agentRuntime.submitTurn(any(RunTurnCommand.class))).thenAnswer(invocation -> {
+            RunTurnCommand submitted = invocation.getArgument(0);
+            return new SubmissionReceipt(
+                    UUID.randomUUID(),
+                    submitted.threadId(),
+                    UUID.randomUUID(),
+                    submitted.taskId(),
+                    SubmissionDisposition.STARTED,
+                    TaskHandle.local(submitted.taskId(), new CompletableFuture<>())
+            );
+        });
 
-        fixture.facade.submitTurn(threadId, command.userMessage());
+        fixture.facade.submitTurn(threadId, "继续分析 Runtime");
 
-        verify(fixture.agentRuntime).submitTurn(command);
-        verifyNoInteractions(fixture.stateStore);
+        verify(fixture.stateStore).findThread(threadId);
+        verify(fixture.agentRuntime).submitTurn(org.mockito.ArgumentMatchers.argThat(command ->
+                command.threadId().equals(threadId)
+                        && command.userMessage().equals("继续分析 Runtime")
+        ));
     }
 
     /**

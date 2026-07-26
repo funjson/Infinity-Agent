@@ -84,6 +84,24 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     public synchronized Optional<AgentThread> findThread(UUID threadId) {
         return Optional.ofNullable(threads.get(threadId));
     }
+
+    /**
+     * 按更新时间和 ID 稳定倒序返回租户可见 Thread。
+     */
+    @Override
+    public synchronized List<AgentThread> listThreads(TenantRef tenantRef, int limit) {
+        Objects.requireNonNull(tenantRef, "tenantRef 不能为空");
+        if (limit < 1 || limit > 200) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 200");
+        }
+        return threads.values().stream()
+                .filter(thread -> thread.tenantRef().equals(tenantRef))
+                .sorted(Comparator.comparing(AgentThread::updatedAt)
+                        .thenComparing(thread -> thread.id().toString())
+                        .reversed())
+                .limit(limit)
+                .toList();
+    }
     /**
      * 更新指定对象的持久化状态。
      */
@@ -122,6 +140,23 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     @Override
     public synchronized Optional<AgentTurn> findTurn(UUID turnId) {
         return Optional.ofNullable(turns.get(turnId));
+    }
+
+    /** 返回最近 Turn，并恢复为从旧到新的阅读顺序。 */
+    @Override
+    public synchronized List<AgentTurn> listTurns(UUID threadId, int limit) {
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        if (limit < 1 || limit > 500) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 500");
+        }
+        List<AgentTurn> recent = turns.values().stream()
+                .filter(turn -> turn.threadId().equals(threadId))
+                .sorted(Comparator.comparingLong(AgentTurn::sequence).reversed())
+                .limit(limit)
+                .toList();
+        ArrayList<AgentTurn> ordered = new ArrayList<>(recent);
+        ordered.sort(Comparator.comparingLong(AgentTurn::sequence));
+        return List.copyOf(ordered);
     }
     /**
      * 更新指定对象的持久化状态。
@@ -1204,6 +1239,23 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
                 .sorted(Comparator.comparingLong(AgentItem::sequence))
                 .limit(limit)
                 .toList();
+    }
+
+    /** 截取最近 Item，并恢复为客户端阅读顺序。 */
+    @Override
+    public synchronized List<AgentItem> listRecentItems(UUID threadId, int limit) {
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        if (limit < 1 || limit > 2_000) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 2000");
+        }
+        List<AgentItem> recent = items.stream()
+                .filter(item -> item.threadId().equals(threadId))
+                .sorted(Comparator.comparingLong(AgentItem::sequence).reversed())
+                .limit(limit)
+                .toList();
+        ArrayList<AgentItem> ordered = new ArrayList<>(recent);
+        ordered.sort(Comparator.comparingLong(AgentItem::sequence));
+        return List.copyOf(ordered);
     }
 
     /**

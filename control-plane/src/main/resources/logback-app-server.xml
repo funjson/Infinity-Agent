@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- stdout 是 JSONL 协议专用通道；任何日志写入 stdout 都会破坏客户端解析。 -->
+    <property name="APP_SERVER_PATTERN"
+              value="%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} level=%-5level service=infinity-app-server logger=%logger{36} traceId=%X{traceId:-} agentThreadId=%X{agentThreadId:-} turnId=%X{turnId:-} taskId=%X{taskId:-} stepId=%X{stepId:-} toolCallId=%X{toolCallId:-} %msg%n"/>
+
+    <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <encoder>
+            <pattern>${APP_SERVER_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="STDERR"/>
+    </root>
+</configuration>

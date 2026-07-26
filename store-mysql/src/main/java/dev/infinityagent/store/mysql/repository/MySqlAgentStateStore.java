@@ -315,6 +315,30 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 threadId.toString()
         ));
     }
+
+    /**
+     * 在数据库中应用租户条件并按最近活动顺序返回有界 Thread。
+     */
+    @Override
+    public List<AgentThread> listThreads(TenantRef tenantRef, int limit) {
+        Objects.requireNonNull(tenantRef, "tenantRef 不能为空");
+        if (limit < 1 || limit > 200) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 200");
+        }
+        return jdbcTemplate.query(
+                """
+                SELECT id, tenant_id, provider_id, model_id, workspace_id,
+                       working_directory, status, version, created_at, updated_at
+                FROM agent_thread
+                WHERE tenant_id = ?
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                THREAD_MAPPER,
+                tenantRef.value(),
+                limit
+        );
+    }
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
      */
@@ -330,6 +354,33 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 TURN_MAPPER,
                 turnId.toString()
         ));
+    }
+
+    /** 在数据库中截取最近 Turn，再恢复为会话阅读顺序。 */
+    @Override
+    public List<AgentTurn> listTurns(UUID threadId, int limit) {
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        if (limit < 1 || limit > 500) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 500");
+        }
+        return jdbcTemplate.query(
+                """
+                SELECT id, thread_id, sequence_no, status, input_kind, user_input,
+                       created_at, updated_at
+                FROM (
+                    SELECT id, thread_id, sequence_no, status, input_kind, user_input,
+                           created_at, updated_at
+                    FROM agent_turn
+                    WHERE thread_id = ?
+                    ORDER BY sequence_no DESC
+                    LIMIT ?
+                ) recent_turn
+                ORDER BY sequence_no ASC
+                """,
+                TURN_MAPPER,
+                threadId.toString(),
+                limit
+        );
     }
     /** 在已建立外层事务边界后插入新的 Task 聚合。 */
     private AgentTask insertTaskInternal(AgentTask task) {
@@ -2212,6 +2263,33 @@ public final class MySqlAgentStateStore implements AgentStateStore {
                 ITEM_MAPPER,
                 threadId.toString(),
                 afterExclusive,
+                limit
+        );
+    }
+
+    /** 在数据库中截取最近 Item，并恢复为 sequence 升序。 */
+    @Override
+    public List<AgentItem> listRecentItems(UUID threadId, int limit) {
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        if (limit < 1 || limit > 2_000) {
+            throw new IllegalArgumentException("limit 必须位于 1 到 2000");
+        }
+        return jdbcTemplate.query(
+                """
+                SELECT sequence_no, public_id, thread_id, turn_id, task_id, step_id,
+                       item_type, payload, created_at
+                FROM (
+                    SELECT sequence_no, public_id, thread_id, turn_id, task_id, step_id,
+                           item_type, payload, created_at
+                    FROM agent_item
+                    WHERE thread_id = ?
+                    ORDER BY sequence_no DESC
+                    LIMIT ?
+                ) recent_item
+                ORDER BY sequence_no ASC
+                """,
+                ITEM_MAPPER,
+                threadId.toString(),
                 limit
         );
     }

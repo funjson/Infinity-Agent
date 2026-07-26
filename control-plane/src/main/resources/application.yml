@@ -35,6 +35,10 @@ management:
         enabled: true
 
 infinity:
+  app-server:
+    # stdio 会占用 stdout 作为 JSONL 协议通道，只能由本地富客户端显式开启。
+    enabled: ${INFINITY_APP_SERVER_ENABLED:false}
+    server-version: ${INFINITY_APP_SERVER_VERSION:0.10.0-SNAPSHOT}
   agent:
     compaction:
       enabled: ${INFINITY_AGENT_COMPACTION_ENABLED:true}
@@ -87,7 +91,8 @@ infinity:
       maximum-task-duration: ${INFINITY_TENANT_MAXIMUM_TASK_DURATION:4h}
       deadline-scan-interval: ${INFINITY_TENANT_DEADLINE_SCAN_INTERVAL:1m}
       # 生产环境按 provider/model 配置每百万 Token 的微单位价格。
-      model-prices: {}
+      # 未配置时保持属性缺省，由 InfinityGovernanceProperties 的空 Map 表达本地零价格策略。
+      # Spring Boot 4 会把 YAML 内联空对象绑定成空字符串，不能使用 model-prices: {}。
 
     # 关闭时不注册协作工具，也不会创建 Worktree。开启前必须确保工作区是 Git 仓库。
     collaboration:

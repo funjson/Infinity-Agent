@@ -27,7 +27,8 @@ class GoalServiceTest {
     private static final Instant NOW = Instant.parse("2026-07-22T00:00:00Z");
     private static final List<UUID> GOAL_IDS = List.of(
             UUID.fromString("20000000-0000-0000-0000-000000000001"),
-            UUID.fromString("20000000-0000-0000-0000-000000000002")
+            UUID.fromString("20000000-0000-0000-0000-000000000002"),
+            UUID.fromString("20000000-0000-0000-0000-000000000003")
     );
 
     /**

@@ -89,9 +89,30 @@ public interface AgentStateStore extends CompactionStore {
     Optional<AgentThread> findThread(UUID threadId);
 
     /**
+     * 按最近更新时间倒序返回指定租户的有界 Thread 列表。
+     *
+     * <p>该查询供 App Server 和管理界面发现会话使用，不参与 Runtime 状态裁决。实现必须在存储层
+     * 应用租户条件，不能先读取全部 Thread 再在进程内过滤。</p>
+     *
+     * @param tenantRef 已认证租户
+     * @param limit 最大返回数量
+     * @return 最近 Thread
+     */
+    List<AgentThread> listThreads(TenantRef tenantRef, int limit);
+
+    /**
      * 按标识查询 Agent Turn。
      */
     Optional<AgentTurn> findTurn(UUID turnId);
+
+    /**
+     * 按 sequence 升序返回 Thread 最近的有界 Turn 集合。
+     *
+     * @param threadId Thread 标识
+     * @param limit 最大返回数量
+     * @return 最近 Turn，保持会话阅读顺序
+     */
+    List<AgentTurn> listTurns(UUID threadId, int limit);
 
     /**
      * 在 Thread 行锁保护下原子创建唯一活动 Turn、Task 和初始历史。
@@ -457,6 +478,15 @@ public interface AgentStateStore extends CompactionStore {
      * @return 按 sequence 升序排列的安全 Item
      */
     List<AgentItem> listItemsAfter(UUID threadId, long afterExclusive, int limit);
+
+    /**
+     * 返回 Thread 最近的有界 Item，并恢复为 sequence 升序。
+     *
+     * @param threadId Thread 标识
+     * @param limit 最大返回数量
+     * @return 最近 Item
+     */
+    List<AgentItem> listRecentItems(UUID threadId, int limit);
 
     /**
      * 返回指定 Thread 当前已经提交的客户端安全事件 head。
