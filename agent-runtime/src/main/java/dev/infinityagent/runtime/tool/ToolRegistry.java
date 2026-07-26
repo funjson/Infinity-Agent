@@ -79,7 +79,10 @@ public final class ToolRegistry implements ToolCatalogProvider {
     ) {
         Objects.requireNonNull(turnContext, "turnContext must not be null");
         Objects.requireNonNull(worldState, "worldState must not be null");
-        return snapshot(activationStore.listActivated(turnContext.threadId()));
+        return snapshot(
+                activationStore.listActivated(turnContext.threadId()),
+                turnContext.taskKind()
+        );
     }
 
     /**
@@ -94,22 +97,39 @@ public final class ToolRegistry implements ToolCatalogProvider {
         Objects.requireNonNull(turnContext, "turnContext 不能为空");
         Objects.requireNonNull(worldState, "worldState 不能为空");
         Objects.requireNonNull(restoringStepId, "restoringStepId 不能为空");
-        return snapshot(activationStore.listActivatedExcept(
-                turnContext.threadId(),
-                restoringStepId
-        ));
+        return snapshot(
+                activationStore.listActivatedExcept(
+                        turnContext.threadId(),
+                        restoringStepId
+                ),
+                turnContext.taskKind()
+        );
     }
 
     /**
      * 根据已激活名称构建包含完整执行器、但只公开直接与已激活工具的目录。
      */
-    private ToolCatalogSnapshot snapshot(Set<String> activated) {
+    private ToolCatalogSnapshot snapshot(
+            Set<String> activated,
+            dev.infinityagent.domain.task.TaskKind taskKind
+    ) {
         Set<String> exposed = new LinkedHashSet<>();
         for (AgentTool tool : tools.values()) {
             ToolExposure exposure = tool.catalogMetadata().exposure();
-            if (exposure == ToolExposure.DIRECT
+            boolean reviewTask =
+                    taskKind == dev.infinityagent.domain.task.TaskKind.REVIEW;
+            boolean readOnly = tool.definition().sideEffect()
+                    == dev.infinityagent.tool.definition.ToolSideEffect.READ_ONLY;
+            String namespace = tool.catalogMetadata().namespace();
+            boolean collaborationTool = "collaboration".equals(namespace);
+            boolean remoteMcpTool = namespace.startsWith("mcp:");
+            // Codex ReviewTask 明确关闭 Web Search 和协作能力。Infinity 还保守排除远端 MCP，
+            // 因为单一 sideEffect 字段无法证明 READ_ONLY MCP 不需要网络或外部凭证。
+            boolean reviewEligible = !reviewTask
+                    || readOnly && !collaborationTool && !remoteMcpTool;
+            if (reviewEligible && (exposure == ToolExposure.DIRECT
                     || exposure == ToolExposure.DEFERRED
-                    && activated.contains(tool.definition().name())) {
+                    && activated.contains(tool.definition().name()))) {
                 exposed.add(tool.definition().name());
             }
         }

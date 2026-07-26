@@ -32,7 +32,7 @@ AgentTaskScheduler ─── Task Lease / Heartbeat
 AgentHarness
       │
       ▼
-SessionTask / RegularSessionTask
+SessionTask / RegularSessionTask / ReviewSessionTask
       │
       ├── StepContextFactory
       ├── ModelInvocationRuntime
@@ -61,6 +61,18 @@ dev.infinityagent.runtime
 ├── support       哈希和可测试等待抽象
 └── tool          工具 Harness、并行栅栏和注册表
 ```
+
+阶段 11/12 新增但仍保持 Runtime 基础设施解耦的类型：
+
+- `ReviewSessionTask`：Codex ReviewTask 对应的独立 SessionTask，复用可靠普通循环；
+- `ModelUsageListener`：供应商正常终态后的用量通知 SPI；
+- `RuntimeTelemetry`：模型 attempt 的轻量观测 SPI，Runtime 不依赖 Micrometer；
+- REVIEW 的工具过滤由 `ToolRegistry` 根据 `TaskKind` 完成，只保留只读且排除协作与远端
+  MCP 工具。Codex 明确关闭 Web Search 与协作；额外排除 MCP 是在统一副作用字段无法证明
+  远端只读工具无网络/凭证依赖时采用的 Infinity 安全适配。
+
+Subagent 根树和 Mailbox 位于独立 `agent-collaboration` 模块。Runtime 只把每个子 Agent 当作
+普通完整 Thread/Turn 运行，不在核心循环中增加通用多 Agent 分支。
 
 ## 4. 核心流程
 

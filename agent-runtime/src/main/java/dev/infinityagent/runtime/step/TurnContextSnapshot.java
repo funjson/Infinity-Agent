@@ -5,6 +5,7 @@ import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.domain.turn.TurnInputKind;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.thread.AgentThread;
+import dev.infinityagent.domain.task.TaskKind;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
 import dev.infinityagent.model.info.ModelInfo;
 
@@ -18,6 +19,7 @@ public record TurnContextSnapshot(
         UUID threadId,
         UUID turnId,
         UUID taskId,
+        TaskKind taskKind,
         int taskAttempt,
         ModelRef modelRef,
         ModelInfo modelInfo,
@@ -39,6 +41,7 @@ public record TurnContextSnapshot(
         Objects.requireNonNull(threadId, "threadId 不能为空");
         Objects.requireNonNull(turnId, "turnId 不能为空");
         Objects.requireNonNull(taskId, "taskId 不能为空");
+        Objects.requireNonNull(taskKind, "taskKind 不能为空");
         if (taskAttempt < 1) {
             throw new IllegalArgumentException("taskAttempt 必须为正数");
         }
@@ -74,6 +77,7 @@ public record TurnContextSnapshot(
                 task.threadId(),
                 task.turnId(),
                 task.id(),
+                task.kind(),
                 task.attempt(),
                 task.modelRef(),
                 modelInfo,

@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infinity-agent-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: infinity-agent-worker
+  template:
+    metadata:
+      labels:
+        app: infinity-agent-worker
+    spec:
+      serviceAccountName: infinity-agent-worker
+      containers:
+        - name: worker
+          image: example.invalid/infinity-agent-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ports:
+            - name: http
+              containerPort: 8091
+          env:
+            - name: INFINITY_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: infinity-agent-worker-auth
+                  key: token
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infinity-agent-worker
+spec:
+  selector:
+    app: infinity-agent-worker
+  ports:
+    - name: http
+      port: 8091
+      targetPort: http
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: infinity-agent-worker
+automountServiceAccountToken: false

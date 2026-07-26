@@ -8,6 +8,11 @@ import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.domain.tenant.TenantRef;
+import dev.infinityagent.governance.InMemoryGovernanceStore;
+import dev.infinityagent.governance.GovernancePolicy;
+import dev.infinityagent.governance.ProductionGovernance;
+import dev.infinityagent.governance.TenantContext;
 import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.model.exception.ModelException;
 import dev.infinityagent.runtime.api.AgentRuntime;
@@ -18,6 +23,7 @@ import dev.infinityagent.runtime.api.SteerTurnCommand;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.time.Clock;
 import java.util.List;
@@ -29,11 +35,19 @@ import java.util.UUID;
  */
 @Service
 public class AgentFacade {
+    private static final String REVIEW_RUBRIC = """
+            <review-task>
+            你是独立审查者。只报告由当前变更引入、可以采取行动的问题。
+            每个发现必须说明严重级别、证据位置、触发条件和影响；若没有发现则明确说明。
+            你不能修改文件、访问网络、派生子代理或执行产生副作用的工具。
+            </review-task>
+            """;
     private final AgentStateStore stateStore;
     private final AgentRuntime agentRuntime;
     private final WorkspaceBindingService workspaceBindingService;
     private final ModelInfoCatalog modelInfoCatalog;
     private final Clock clock;
+    private final ProductionGovernance governance;
     /**
      * 创建控制面应用服务，并注入状态存储、Runtime、精确模型目录和统一时钟。
      *
@@ -42,13 +56,16 @@ public class AgentFacade {
      * @param workspaceBindingService Thread 工作区绑定服务
      * @param modelInfoCatalog 精确模型准入与能力目录
      * @param clock 统一时钟
+     * @param governance 租户配额和成本治理
      */
+    @Autowired
     public AgentFacade(
             AgentStateStore stateStore,
             AgentRuntime agentRuntime,
             WorkspaceBindingService workspaceBindingService,
             ModelInfoCatalog modelInfoCatalog,
-            Clock clock
+            Clock clock,
+            ProductionGovernance governance
     ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.agentRuntime = Objects.requireNonNull(agentRuntime, "agentRuntime must not be null");
@@ -58,6 +75,31 @@ public class AgentFacade {
         );
         this.modelInfoCatalog = Objects.requireNonNull(modelInfoCatalog, "modelInfoCatalog 不能为空");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.governance = Objects.requireNonNull(governance, "governance 不能为空");
+    }
+
+    /**
+     * 创建使用单租户开发治理的兼容门面，供不启动 Spring 的既有模块测试使用。
+     */
+    public AgentFacade(
+            AgentStateStore stateStore,
+            AgentRuntime agentRuntime,
+            WorkspaceBindingService workspaceBindingService,
+            ModelInfoCatalog modelInfoCatalog,
+            Clock clock
+    ) {
+        this(
+                stateStore,
+                agentRuntime,
+                workspaceBindingService,
+                modelInfoCatalog,
+                clock,
+                new ProductionGovernance(
+                        new InMemoryGovernanceStore(),
+                        GovernancePolicy.developmentDefaults(),
+                        clock
+                )
+        );
     }
     /**
      * 创建新的持久化 Agent Thread。
@@ -97,6 +139,7 @@ public class AgentFacade {
         WorkspaceRef workspaceRef = workspaceBindingService.bind(workspaceId, workingDirectory);
         return stateStore.createThread(
                 threadId,
+                TenantContext.current(),
                 modelRef,
                 workspaceRef,
                 clock.instant()
@@ -106,15 +149,20 @@ public class AgentFacade {
      * 查询 Agent Thread，不存在时抛出业务异常。
      */
     public AgentThread getThread(UUID threadId) {
-        return stateStore.findThread(threadId)
+        AgentThread thread = stateStore.findThread(threadId)
                 .orElseThrow(() -> new AgentThreadNotFoundException(threadId));
+        requireTenant(thread);
+        return thread;
     }
     /**
      * 查询 Agent Task，不存在时抛出业务异常。
      */
     public AgentTask getTask(UUID taskId) {
-        return stateStore.findTask(taskId)
+        AgentTask task = stateStore.findTask(taskId)
                 .orElseThrow(() -> new TaskNotFoundException(taskId));
+        requireTenant(stateStore.findThread(task.threadId())
+                .orElseThrow(() -> new AgentThreadNotFoundException(task.threadId())));
+        return task;
     }
     /**
      * 查询指定 Thread 的追加式生命周期事件。
@@ -134,9 +182,30 @@ public class AgentFacade {
         // Start 与 Steer 必须共享同一个 RunTurnCommand 输入边界；先构造命令可以确保
         // 超限或空白输入在读取 Thread、创建 Turn 或写入 Steer Inbox 之前稳定失败。
         RunTurnCommand command = new RunTurnCommand(threadId, message);
-        // Thread 存在性由 Runtime 命令边界统一校验。Facade 不再先查询一次，避免正常
-        // 提交在进入 Submission Loop 前产生两次相同读取，也避免两个边界给出不同错误。
-        return agentRuntime.submitTurn(command);
+        // Facade 必须先读取 Thread 完成租户授权和治理准入；Runtime 随后重读聚合以裁决
+        // Active Turn。这两个检查属于不同信任边界，不应为减少一次读取而跳过任一边界。
+        return submitCommand(getThread(threadId), command);
+    }
+
+    /**
+     * 启动只读、无网络且不能派生子代理的独立 ReviewTask。
+     *
+     * @param threadId 目标 Thread
+     * @param scope 审查范围或补充要求
+     * @return Review Task 提交回执
+     */
+    public SubmissionReceipt submitReview(UUID threadId, String scope) {
+        AgentThread thread = getThread(threadId);
+        String normalizedScope = scope == null || scope.isBlank()
+                ? "审查当前工作区相对于基线的全部变更。"
+                : scope;
+        RunTurnCommand command = RunTurnCommand.review(
+                threadId,
+                REVIEW_RUBRIC + "\n<review-scope>\n"
+                        + normalizedScope
+                        + "\n</review-scope>"
+        );
+        return submitCommand(thread, command);
     }
 
     /**
@@ -160,6 +229,7 @@ public class AgentFacade {
                 messageId == null ? UUID.randomUUID() : messageId,
                 message
         );
+        getThread(threadId);
         return agentRuntime.steerTurn(command);
     }
     /**
@@ -176,5 +246,35 @@ public class AgentFacade {
         return agentRuntime.recoverAbandonedTasks().stream()
                 .map(TaskHandle::taskId)
                 .toList();
+    }
+
+    /**
+     * 在治理租约保护下提交一个已经完成输入校验的 Runtime 命令。
+     */
+    private SubmissionReceipt submitCommand(AgentThread thread, RunTurnCommand command) {
+        governance.admitTask(thread.tenantRef(), command.taskId());
+        try {
+            SubmissionReceipt receipt = agentRuntime.submitTurn(command);
+            // 配额租约必须覆盖完整异步 Task 生命周期。这里的回调只释放治理租约，
+            // 不参与 Task 终态裁决，也不会改变调用方看到的完成结果。
+            receipt.taskHandle().completion().whenComplete((result, failure) ->
+                    governance.releaseTask(thread.tenantRef(), command.taskId())
+            );
+            return receipt;
+        } catch (RuntimeException failure) {
+            governance.releaseTask(thread.tenantRef(), command.taskId());
+            throw failure;
+        }
+    }
+
+    /**
+     * 校验当前认证租户拥有目标 Thread。
+     */
+    private static void requireTenant(AgentThread thread) {
+        TenantRef current = TenantContext.current();
+        if (!thread.tenantRef().equals(current)) {
+            // 不向调用方区分“对象存在但属于其他租户”和“不存在”，避免跨租户枚举。
+            throw new SecurityException("目标 Agent Thread 不属于当前租户");
+        }
     }
 }

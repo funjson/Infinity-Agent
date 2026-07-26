@@ -219,6 +219,20 @@ public class ApiExceptionHandler {
     }
 
     /**
+     * 将跨租户访问拒绝转换为不泄露对象存在性的 404。
+     */
+    @ExceptionHandler(SecurityException.class)
+    @ResponseStatus(HttpStatus.NOT_FOUND)
+    Map<String, Object> handleTenantBoundary(SecurityException exception) {
+        LOGGER.warn(
+                "infinity.agent.api.tenant_boundary_rejected",
+                AgentLogContext.empty(),
+                "authorized=false"
+        );
+        return error("THREAD_NOT_FOUND", "Agent Thread 不存在");
+    }
+
+    /**
      * 将未分类异常收口为固定 500 响应，并只在日志中记录异常类型。
      *
      * @param exception 未分类异常

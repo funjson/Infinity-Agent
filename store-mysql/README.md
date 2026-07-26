@@ -41,6 +41,8 @@ dev.infinityagent.store.mysql
 |---|---|
 | `MySqlStoreConfiguration` | 通过 Spring JDBC 和事务管理器注册 MySQL 状态存储 Bean。 |
 | `MySqlAgentStateStore` | 实现 Thread、Turn、Task、Step、Transcript、Item、ToolExecution、Lease 和 QueuedInput 的全部读写及 CAS。 |
+| `MySqlCollaborationStore` | 使用根树行锁保存 Subagent 节点、执行许可和幂等 Mailbox。 |
+| `MySqlGovernanceStore` | 使用租户行锁保存 Task 配额、用量、Eval、发布状态和安全审计。 |
 | `MySqlRolloutStore` | 提供 canonical Rollout 查询、普通追加和 Replay checkpoint 端口；分页使用同一事务捕获 head，并以 `sequence <= head` 限定页面。 |
 | `MySqlRolloutAppender` | 在调用方事务中执行第二层 schema/type/载荷准入、分配严格 Thread sequence，并隔离普通追加与专用回滚追加。 |
 | `MySqlGoalStore` | 以 goalId/revision CAS 维护当前 Goal，支持已有 Goal 的正文/状态/预算部分更新、按采样 goalId 幂等应用 Turn Error，并与 Goal Rollout 事实同事务提交。 |
@@ -154,6 +156,9 @@ dev.infinityagent.store.mysql
 - `V6__persist_model_provider_state.sql`：为 Transcript 增加 Provider State 的供应商、线协议、状态类型与可回放标记，用于按原始顺序恢复 Responses reasoning item 和 Chat `reasoning_content`。
 - `V7__persist_task_model_snapshot.sql`：在 Task 中保存协议、四个能力位、协议 Profile 与 Provider Route 指纹；不保存 API Key。V7 前任务因无法反推原始契约而标记 `LEGACY_UNAVAILABLE`，恢复时 fail-closed。
 - `V8__persist_task_base_instructions.sql`：在 Task 快照中以 `LONGTEXT` 保存创建时冻结的可信基础指令。V8 前任务没有该事实，迁移统一标记 `LEGACY_UNAVAILABLE`；禁止用当前配置回填后继续旧任务。
+- `V19__add_thread_tenant.sql`：为 Thread 增加稳定租户归属；历史数据明确归入默认租户。
+- `V20__create_subagent_collaboration.sql`：创建根树计数、Subagent、执行许可和 Mailbox 表。
+- `V21__create_production_governance.sql`：创建租户配额、幂等用量、Eval、发布和治理审计表。
 - `V9__remove_task_initial_workspace_revision.sql`：删除 Task 创建阶段预捕获但未参与采样或恢复裁决的重复工作区修订；历史 V2 保持不变。
 - `V10__harden_tool_observation_batches.sql`：收紧 Tool Observation 批次的唯一性与恢复约束。
 - `V11__create_canonical_rollout.sql`：增加 canonical Rollout、Replay checkpoint、历史修订和

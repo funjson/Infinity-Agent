@@ -48,6 +48,8 @@ public final class ModelInvocationRuntime {
     private final Duration maximumDelay;
     private final Sleeper sleeper;
     private final ModelStreamObserver streamObserver;
+    private final ModelUsageListener usageListener;
+    private final RuntimeTelemetry telemetry;
     /**
      * 创建模型调用运行时，并校验重试次数、退避区间、状态存储和时钟依赖。
      */
@@ -68,7 +70,9 @@ public final class ModelInvocationRuntime {
                 initialDelay,
                 maximumDelay,
                 sleeper,
-                ModelStreamObserver.NONE
+                ModelStreamObserver.NONE,
+                ModelUsageListener.noop(),
+                RuntimeTelemetry.noop()
         );
     }
 
@@ -97,6 +101,73 @@ public final class ModelInvocationRuntime {
             Sleeper sleeper,
             ModelStreamObserver streamObserver
     ) {
+        this(
+                modelGateway,
+                stateStore,
+                clock,
+                maxRetries,
+                initialDelay,
+                maximumDelay,
+                sleeper,
+                streamObserver,
+                ModelUsageListener.noop(),
+                RuntimeTelemetry.noop()
+        );
+    }
+
+    /**
+     * 创建同时支持流观察和安全用量观察的模型调用运行时。
+     *
+     * @param modelGateway 供应商无关模型网关
+     * @param stateStore 运行时事实存储
+     * @param clock 统一时钟
+     * @param maxRetries 最大重试次数
+     * @param initialDelay 初始重试延迟
+     * @param maximumDelay 最大重试延迟
+     * @param sleeper 可观察取消的等待实现
+     * @param streamObserver 模型增量观察器
+     * @param usageListener 模型终态用量观察器
+     */
+    public ModelInvocationRuntime(
+            ModelGateway modelGateway,
+            AgentStateStore stateStore,
+            Clock clock,
+            int maxRetries,
+            Duration initialDelay,
+            Duration maximumDelay,
+            Sleeper sleeper,
+            ModelStreamObserver streamObserver,
+            ModelUsageListener usageListener
+    ) {
+        this(
+                modelGateway,
+                stateStore,
+                clock,
+                maxRetries,
+                initialDelay,
+                maximumDelay,
+                sleeper,
+                streamObserver,
+                usageListener,
+                RuntimeTelemetry.noop()
+        );
+    }
+
+    /**
+     * 创建同时支持流观察、用量记账和遥测的模型调用运行时。
+     */
+    public ModelInvocationRuntime(
+            ModelGateway modelGateway,
+            AgentStateStore stateStore,
+            Clock clock,
+            int maxRetries,
+            Duration initialDelay,
+            Duration maximumDelay,
+            Sleeper sleeper,
+            ModelStreamObserver streamObserver,
+            ModelUsageListener usageListener,
+            RuntimeTelemetry telemetry
+    ) {
         this.modelGateway = Objects.requireNonNull(modelGateway, "modelGateway must not be null");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -105,6 +176,8 @@ public final class ModelInvocationRuntime {
                 streamObserver,
                 "streamObserver must not be null"
         );
+        this.usageListener = Objects.requireNonNull(usageListener, "usageListener 不能为空");
+        this.telemetry = Objects.requireNonNull(telemetry, "telemetry 不能为空");
         if (maxRetries < 0) {
             throw new IllegalArgumentException("maxRetries must be non-negative");
         }
@@ -147,8 +220,15 @@ public final class ModelInvocationRuntime {
                         "模型调用失去 task attempt 写入权：" + request.taskId()
                 );
             }
-            try {
-                return consumeModelStream(request, cancellationSignal);
+            try (RuntimeTelemetry.ModelCallScope scope = telemetry.openModelCall(request)) {
+                try {
+                    ModelStep step = consumeModelStream(request, cancellationSignal);
+                    scope.success(step.usage());
+                    return step;
+                } catch (RuntimeException failure) {
+                    scope.failure(failure);
+                    throw failure;
+                }
             } catch (ModelException failure) {
                 if (!failure.retryable() || attempt > maxRetries) {
                     throw failure;
@@ -237,27 +317,50 @@ public final class ModelInvocationRuntime {
                 }
                 if (event instanceof ModelResponseCompleted completed) {
                     validateNormalTerminal(completedOutputs, completed.stopReason());
-                    return new ModelStep(
+                    ModelStep step = new ModelStep(
                             List.copyOf(completedOutputs),
                             completed.stopReason(),
                             completed.usage()
                     );
+                    notifyUsage(request, step);
+                    return step;
                 }
                 if (event instanceof ModelResponseTerminated terminated) {
                     // failed/incomplete 已经是供应商终态，不属于可重试传输异常。文本和
                     // Provider State 可以交给 Harness 审计收口，但即使 Function Call
                     // 曾经完整到达，也不能在非正常 sampling 后跨过工具派发边界。
-                    return new ModelStep(
+                    ModelStep step = new ModelStep(
                             terminated.retainedOutputs(),
                             terminated.stopReason(),
                             terminated.usage()
                     );
+                    notifyUsage(request, step);
+                    return step;
                 }
                 throw new ModelException(
                         ModelErrorKind.FATAL,
                         "Runtime 不支持的模型响应事件：" + event.getClass().getSimpleName()
                 );
             }
+        }
+    }
+
+    /**
+     * 在隔离边界内通知用量监听器，避免旁路存储失败触发模型重试。
+     */
+    private void notifyUsage(ModelRequest request, ModelStep step) {
+        try {
+            usageListener.onUsage(request, step.usage());
+        } catch (RuntimeException failure) {
+            LOGGER.warn(
+                    "infinity.agent.model.usage_listener_failed",
+                    AgentLogContext.task(
+                            request.threadId(),
+                            request.turnId(),
+                            request.taskId()
+                    ).withStep(request.stepId()),
+                    "errorType=" + failure.getClass().getSimpleName()
+            );
         }
     }
 

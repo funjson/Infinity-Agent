@@ -2,6 +2,7 @@ package dev.infinityagent.runtime.api;
 
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
 import dev.infinityagent.domain.turn.TurnInputKind;
+import dev.infinityagent.domain.task.TaskKind;
 
 import java.util.Objects;
 import java.util.UUID;
@@ -13,6 +14,7 @@ public record RunTurnCommand(
         UUID threadId,
         UUID turnId,
         UUID taskId,
+        TaskKind taskKind,
         TurnInputKind inputKind,
         String userMessage
 ) {
@@ -29,6 +31,7 @@ public record RunTurnCommand(
         Objects.requireNonNull(threadId, "threadId must not be null");
         Objects.requireNonNull(turnId, "turnId must not be null");
         Objects.requireNonNull(taskId, "taskId must not be null");
+        Objects.requireNonNull(taskKind, "taskKind 不能为空");
         Objects.requireNonNull(inputKind, "inputKind must not be null");
         // HTTP、SDK 与内部调用都通过同一命令校验输入；null 和纯空白必须得到相同的
         // 稳定错误，不能让某一入口先抛出携带实现细节的 NullPointerException。
@@ -51,6 +54,7 @@ public record RunTurnCommand(
                 threadId,
                 UUID.randomUUID(),
                 UUID.randomUUID(),
+                TaskKind.REGULAR,
                 TurnInputKind.USER,
                 userMessage
         );
@@ -68,8 +72,23 @@ public record RunTurnCommand(
                 threadId,
                 UUID.randomUUID(),
                 UUID.randomUUID(),
+                TaskKind.REGULAR,
                 TurnInputKind.INTERNAL_CONTEXT,
                 contextFragment
+        );
+    }
+
+    /**
+     * 创建受 ReviewTask 工具限制和审查规则约束的 Review Turn。
+     */
+    public static RunTurnCommand review(UUID threadId, String reviewInput) {
+        return new RunTurnCommand(
+                threadId,
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                TaskKind.REVIEW,
+                TurnInputKind.INTERNAL_CONTEXT,
+                reviewInput
         );
     }
 }

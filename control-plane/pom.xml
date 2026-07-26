@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.infinityagent</groupId>
         <artifactId>infinity-agent-parent</artifactId>
-        <version>0.8.0-SNAPSHOT</version>
+        <version>0.10.0-SNAPSHOT</version>
     </parent>
     <artifactId>control-plane</artifactId>
     <name>Infinity Agent 控制面</name>
@@ -55,6 +55,16 @@
         <dependency>
             <groupId>dev.infinityagent</groupId>
             <artifactId>agent-mcp</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-collaboration</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>production-governance</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
@@ -112,6 +122,14 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
         </dependency>
         <dependency>
             <groupId>org.flywaydb</groupId>

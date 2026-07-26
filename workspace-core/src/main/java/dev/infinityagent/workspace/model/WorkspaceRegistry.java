@@ -12,12 +12,15 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 保存管理员登记的工作区，并把 Thread 的相对工作目录解析为可信描述对象。
  */
 public final class WorkspaceRegistry {
     private final Map<String, WorkspaceDefinition> definitions;
+    private final Set<String> configuredIds;
     private final WorkspacePathPolicy pathPolicy;
 
     /**
@@ -51,7 +54,8 @@ public final class WorkspaceRegistry {
         if (values.isEmpty()) {
             throw new IllegalArgumentException("至少需要登记一个工作区");
         }
-        this.definitions = Map.copyOf(values);
+        this.definitions = new ConcurrentHashMap<>(values);
+        this.configuredIds = Set.copyOf(values.keySet());
     }
 
     /**
@@ -70,7 +74,37 @@ public final class WorkspaceRegistry {
      * @return 工作区定义映射
      */
     public Map<String, WorkspaceDefinition> definitions() {
-        return definitions;
+        return Map.copyOf(definitions);
+    }
+
+    /**
+     * 登记由受信任控制面创建的临时工作区。
+     *
+     * <p>该入口只供 Worktree 供应器使用，模型不能提供根路径。相同标识和定义重复登记
+     * 保持幂等，不同定义不能覆盖既有安全边界。</p>
+     *
+     * @param definition 已完成真实目录校验的工作区定义
+     */
+    public void registerEphemeral(WorkspaceDefinition definition) {
+        Objects.requireNonNull(definition, "definition 不能为空");
+        definitions.compute(definition.workspaceId(), (id, existing) -> {
+            if (existing == null || existing.equals(definition)) {
+                return definition;
+            }
+            throw new IllegalStateException("临时工作区标识已经绑定其他路径");
+        });
+    }
+
+    /**
+     * 移除创建失败且尚未绑定 Thread 的临时工作区定义。
+     *
+     * @param workspaceId 临时工作区标识
+     */
+    public void unregisterEphemeral(String workspaceId) {
+        if (configuredIds.contains(workspaceId)) {
+            throw new IllegalArgumentException("不能移除管理员静态登记的工作区");
+        }
+        definitions.remove(workspaceId);
     }
 
     /**

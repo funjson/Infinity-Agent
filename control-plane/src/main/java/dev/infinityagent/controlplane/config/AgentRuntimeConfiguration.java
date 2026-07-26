@@ -9,7 +9,10 @@ import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.model.ModelUsageListener;
+import dev.infinityagent.runtime.model.RuntimeTelemetry;
 import dev.infinityagent.runtime.harness.RegularSessionTask;
+import dev.infinityagent.runtime.harness.ReviewSessionTask;
 import dev.infinityagent.runtime.goal.GoalUsageTracker;
 import dev.infinityagent.runtime.compaction.ContextCompactionRuntime;
 import dev.infinityagent.runtime.scheduler.TaskCompletionListener;
@@ -148,6 +151,7 @@ public class AgentRuntimeConfiguration {
      * @param stateStore 状态存储
      * @param clock 统一时钟
      * @param config Harness 配置
+     * @param usageListeners 模型用量旁路观察器
      * @return 模型调用运行时
      */
     @Bean
@@ -155,7 +159,9 @@ public class AgentRuntimeConfiguration {
             ModelGateway modelGateway,
             AgentStateStore stateStore,
             Clock clock,
-            AgentHarnessConfig config
+            AgentHarnessConfig config,
+            List<ModelUsageListener> usageListeners,
+            RuntimeTelemetry telemetry
     ) {
         return new ModelInvocationRuntime(
                 modelGateway,
@@ -164,7 +170,10 @@ public class AgentRuntimeConfiguration {
                 config.modelMaxRetries(),
                 config.retryInitialDelay(),
                 config.retryMaximumDelay(),
-                Sleeper.system()
+                Sleeper.system(),
+                dev.infinityagent.model.stream.ModelStreamObserver.NONE,
+                ModelUsageListener.compose(usageListeners),
+                telemetry
         );
     }
 
@@ -229,7 +238,7 @@ public class AgentRuntimeConfiguration {
                 turnErrorListener,
                 compactionRuntime,
                 clock,
-                List.of(new RegularSessionTask())
+                List.of(new RegularSessionTask(), new ReviewSessionTask())
         );
     }
 

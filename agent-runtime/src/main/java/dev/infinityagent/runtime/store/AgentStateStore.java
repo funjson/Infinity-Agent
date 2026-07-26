@@ -17,6 +17,7 @@ import dev.infinityagent.domain.tool.ToolExecutionStatus;
 import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.domain.tenant.TenantRef;
 
 import java.time.Instant;
 import java.util.List;
@@ -40,10 +41,29 @@ public interface AgentStateStore extends CompactionStore {
      */
     AgentThread createThread(
             UUID threadId,
+            TenantRef tenantRef,
             ModelRef modelRef,
             WorkspaceRef workspaceRef,
             Instant now
     );
+
+    /**
+     * 创建使用默认租户并绑定指定工作区的 Agent Thread。
+     *
+     * @param threadId 会话标识
+     * @param modelRef 模型引用
+     * @param workspaceRef 工作区引用
+     * @param now 创建时间
+     * @return 新建会话
+     */
+    default AgentThread createThread(
+            UUID threadId,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    ) {
+        return createThread(threadId, TenantRef.defaultRef(), modelRef, workspaceRef, now);
+    }
 
     /**
      * 创建使用默认工作区的 Agent Thread，供兼容测试和单工作区部署使用。
@@ -54,7 +74,13 @@ public interface AgentStateStore extends CompactionStore {
      * @return 新建会话
      */
     default AgentThread createThread(UUID threadId, ModelRef modelRef, Instant now) {
-        return createThread(threadId, modelRef, WorkspaceRef.defaultRef(), now);
+        return createThread(
+                threadId,
+                TenantRef.defaultRef(),
+                modelRef,
+                WorkspaceRef.defaultRef(),
+                now
+        );
     }
 
     /**

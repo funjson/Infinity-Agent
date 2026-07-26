@@ -21,6 +21,7 @@ import dev.infinityagent.domain.transcript.TranscriptEntry;
 import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.domain.tenant.TenantRef;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -65,11 +66,12 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     @Override
     public synchronized AgentThread createThread(
             UUID threadId,
+            TenantRef tenantRef,
             ModelRef modelRef,
             WorkspaceRef workspaceRef,
             Instant now
     ) {
-        AgentThread thread = AgentThread.create(threadId, modelRef, workspaceRef, now);
+        AgentThread thread = AgentThread.create(threadId, tenantRef, modelRef, workspaceRef, now);
         if (threads.putIfAbsent(threadId, thread) != null) {
             throw new IllegalArgumentException("Thread already exists: " + threadId);
         }
@@ -88,7 +90,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     private void replaceThreadStatus(UUID threadId, ThreadStatus status, Instant now) {
         AgentThread current = require(threads, threadId, "thread");
         threads.put(threadId, new AgentThread(
-                current.id(), current.modelRef(), current.workspaceRef(), status,
+                current.id(), current.tenantRef(), current.modelRef(), current.workspaceRef(), status,
                 current.version() + 1, current.createdAt(), now
         ));
     }
@@ -566,7 +568,8 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
                 turn.inputKind(), turn.userInput(), turn.createdAt(), now
         ));
         threads.put(thread.id(), new AgentThread(
-                thread.id(), thread.modelRef(), thread.workspaceRef(), ThreadStatus.RECOVERING,
+                thread.id(), thread.tenantRef(), thread.modelRef(), thread.workspaceRef(),
+                ThreadStatus.RECOVERING,
                 thread.version() + 1, thread.createdAt(), now
         ));
         appendItemInternal(recovering, null, recoveryStartedItem);

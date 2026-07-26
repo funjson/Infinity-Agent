@@ -64,11 +64,40 @@ public record AgentTask(
             String configurationFingerprint,
             Instant now
     ) {
-        return new AgentTask(
+        return create(
                 id,
                 threadId,
                 turnId,
                 TaskKind.REGULAR,
+                modelSnapshot,
+                maxSteps,
+                maxOutputTokens,
+                parallelToolCalls,
+                configurationFingerprint,
+                now
+        );
+    }
+
+    /**
+     * 创建指定 SessionTask 类型的尚未调度任务。
+     */
+    public static AgentTask create(
+            UUID id,
+            UUID threadId,
+            UUID turnId,
+            TaskKind kind,
+            TaskModelSnapshot modelSnapshot,
+            int maxSteps,
+            int maxOutputTokens,
+            boolean parallelToolCalls,
+            String configurationFingerprint,
+            Instant now
+    ) {
+        return new AgentTask(
+                id,
+                threadId,
+                turnId,
+                kind,
                 TaskStatus.CREATED,
                 modelSnapshot,
                 maxSteps,

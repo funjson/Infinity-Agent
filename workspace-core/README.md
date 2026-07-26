@@ -61,7 +61,7 @@ RepositoryContextSnapshot
 | 类 | 职责 |
 |---|---|
 | `WorkspaceDefinition` | 保存管理员登记的逻辑工作区、真实根目录和使用 `/` 的默认逻辑工作目录。 |
-| `WorkspaceRegistry` | 解析逻辑工作区并拒绝重复标识、越界目录和符号链接。 |
+| `WorkspaceRegistry` | 解析逻辑工作区并拒绝重复标识、越界目录和符号链接；允许受信任控制面幂等登记和恢复临时 Worktree。 |
 | `WorkspaceDescriptor` | 保存一次 Thread 使用的可信真实路径，以及固定使用 `/` 的跨平台逻辑工作目录。 |
 | `ThreadWorkspaceResolver` | 按 Thread 标识解析工作区的基础设施端口。 |
 | `WorkspaceFileEntry` | 文件列表中的相对路径、类型和大小。 |

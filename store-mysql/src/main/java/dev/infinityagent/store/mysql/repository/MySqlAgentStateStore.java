@@ -26,6 +26,7 @@ import dev.infinityagent.domain.transcript.TranscriptEntryType;
 import dev.infinityagent.domain.transcript.ProviderStateRef;
 import dev.infinityagent.domain.turn.TurnStatus;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
+import dev.infinityagent.domain.tenant.TenantRef;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.store.ActiveTaskCreation;
 import dev.infinityagent.runtime.store.ActiveTaskConflictException;
@@ -83,6 +84,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
 
     private static final RowMapper<AgentThread> THREAD_MAPPER = (rs, rowNum) -> new AgentThread(
             uuid(rs, "id"),
+            new TenantRef(rs.getString("tenant_id")),
             new ModelRef(rs.getString("provider_id"), rs.getString("model_id")),
             new WorkspaceRef(
                     rs.getString("workspace_id"),
@@ -233,21 +235,29 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     @Override
     public AgentThread createThread(
             UUID threadId,
+            TenantRef tenantRef,
             ModelRef modelRef,
             WorkspaceRef workspaceRef,
             Instant now
     ) {
-        AgentThread created = AgentThread.create(threadId, modelRef, workspaceRef, now);
+        AgentThread created = AgentThread.create(
+                threadId,
+                tenantRef,
+                modelRef,
+                workspaceRef,
+                now
+        );
         AgentThread committed = transactionTemplate.execute(status -> {
             jdbcTemplate.update(
                     """
                     INSERT INTO agent_thread(
-                        id, provider_id, model_id, workspace_id, working_directory,
+                        id, tenant_id, provider_id, model_id, workspace_id, working_directory,
                         status, version, rollout_mode, rollout_head_sequence,
                         history_revision, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 'EVENT_LOG', 0, 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'EVENT_LOG', 0, 0, ?, ?)
                     """,
                     threadId.toString(),
+                    tenantRef.value(),
                     modelRef.providerId(),
                     modelRef.modelId(),
                     workspaceRef.workspaceId(),
@@ -296,7 +306,7 @@ public final class MySqlAgentStateStore implements AgentStateStore {
     public Optional<AgentThread> findThread(UUID threadId) {
         return first(jdbcTemplate.query(
                 """
-                SELECT id, provider_id, model_id, workspace_id, working_directory,
+                SELECT id, tenant_id, provider_id, model_id, workspace_id, working_directory,
                        status, version, created_at, updated_at
                 FROM agent_thread
                 WHERE id = ?

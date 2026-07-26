@@ -130,6 +130,46 @@ import tools.jackson.databind.json.JsonMapper;
 Boot 3 时代的 `com.fasterxml.jackson.databind.ObjectMapper`。
 
 控制面使用 `@Service`、`@Configuration`、`@Bean` 和 `@RestController` 表达 Spring 组件职责。
+
+## 阶段 11：Subagent 与 Review
+
+| 类型 | 职责 |
+|---|---|
+| `InfinityCollaborationProperties` | 配置根树总量、深度、执行并发和受信任 Worktree 根目录。 |
+| `CollaborationConfiguration` | 注册协作工具、AgentControl、Runtime/Workspace 适配器和启动恢复。 |
+| `JacksonCollaborationToolCodec` | 使用 Jackson 3 编解码协作工具参数与结果。 |
+| `GitWorktreeSubagentWorkspace` | 使用固定 Git 参数供应独立 Worktree，并在重启后恢复动态注册。 |
+| `ControlPlaneSubagentRuntime` | 把子代理映射为完整 Thread、Turn、Steer 和 Agent Runtime。 |
+| `MailboxWorldStateProvider` | 把目标 Agent 未消费 Mailbox 作为有界低信任世界状态注入。 |
+
+协作能力默认关闭。启用后模型只获得 Codex v2 的六个 subagent 工具。`send_message` 不启动
+空闲 Agent，`followup_task` 才根据活动状态选择 Steer 或新 Turn。Worktree 供应是
+**Infinity 工程适配**。
+
+`AgentFacade.submitReview` 和 `ThreadController` 的 review 入口创建 `TaskKind.REVIEW`；
+`AgentRuntimeConfiguration` 注册 `ReviewSessionTask`。Review 只看到只读、非协作工具。
+
+## 阶段 12：生产治理与观测
+
+| 类型 | 职责 |
+|---|---|
+| `InfinityGovernanceProperties` | 绑定默认租户限制、模型价格、发布要求和租户 Header。 |
+| `ProductionGovernanceConfiguration` | 组装生产治理、用量监听、Secret Broker 和租户过滤器。 |
+| `TenantContextFilter` | 在同步 HTTP 请求范围建立已认证租户上下文并在退出时清理。 |
+| `MicrometerRuntimeTelemetry` | 把 Runtime 模型 attempt 映射为不含敏感正文的 Observation。 |
+| `GovernanceDeadlineMonitor` | 低频扫描治理截止时间，并通过正常 Runtime 中断收口超时 Task。 |
+
+`TenantContextFilter` 只有在显式配置后才信任 Header；生产部署必须由上游认证网关校验并覆盖
+该 Header。后台任务、恢复和模型用量从持久化 `AgentThread.tenantRef` 读取租户，不能依赖
+线程本地变量。
+
+控制面只记录 provider、model、状态、耗时和 Token 数，不把 Prompt、源码、工具参数、输出、
+Secret 或供应商完整异常写入 Logback/OTLP。
+
+`maximum-task-duration` 不是仅用于回收配额的过期时间。`GovernanceDeadlineMonitor` 发现过期
+Task 后调用 `AgentRuntime.interruptTask`，让 Harness 继续执行取消宽限期、Tool UNKNOWN 和
+单一终态；确认 Task 终结后才释放治理租约。监视器使用一个固定低频平台线程，不为每个 Task
+创建定时 Future。
 单构造器 Bean 采用 Spring 原生隐式构造器注入，不添加重复的 `@Autowired`，也不使用字段注入。
 当前没有为了省略少量构造器而引入 Lombok；Domain/Runtime 的校验和依赖边界保持显式代码。
 

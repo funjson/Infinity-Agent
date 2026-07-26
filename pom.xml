@@ -13,7 +13,7 @@
 
     <groupId>dev.infinityagent</groupId>
     <artifactId>infinity-agent-parent</artifactId>
-    <version>0.8.0-SNAPSHOT</version>
+    <version>0.10.0-SNAPSHOT</version>
     <packaging>pom</packaging>
     <name>Infinity Agent（无限 Agent）</name>
     <description>使用 Java、Spring Boot 和 MySQL 构建的多模型通用 Agent 运行时。</description>
@@ -28,6 +28,8 @@
         <module>agent-skills</module>
         <module>context-source-spi</module>
         <module>agent-mcp</module>
+        <module>agent-collaboration</module>
+        <module>production-governance</module>
         <module>model-spi</module>
         <module>tool-spi</module>
         <module>execution-spi</module>
@@ -55,6 +57,8 @@
         <re2j.version>1.8</re2j.version>
         <testcontainers.version>2.0.5</testcontainers.version>
         <maven-enforcer-plugin.version>3.6.2</maven-enforcer-plugin.version>
+        <!-- OpenAI OkHttp 4 与 OTel OkHttp 5 共享 Okio；统一到 OTel 已解析的兼容版本。 -->
+        <okio.version>3.16.4</okio.version>
         <surefire.fail-if-no-tests>true</surefire.fail-if-no-tests>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
@@ -71,6 +75,16 @@
                 <groupId>com.google.re2j</groupId>
                 <artifactId>re2j</artifactId>
                 <version>${re2j.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.squareup.okio</groupId>
+                <artifactId>okio</artifactId>
+                <version>${okio.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.squareup.okio</groupId>
+                <artifactId>okio-jvm</artifactId>
+                <version>${okio.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.modelcontextprotocol.sdk</groupId>

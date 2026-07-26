@@ -229,10 +229,11 @@ public final class AgentRuntime implements AutoCloseable {
         );
         // Task 创建只冻结 Turn 级执行配置。动态世界状态必须等到实际 Step 开始后捕获，
         // 否则这里的预捕获既不会被模型使用，又会让 Task 创建与首个 Step 观察到不同修订。
-        AgentTask task = AgentTask.regular(
+        AgentTask task = AgentTask.create(
                 command.taskId(),
                 thread.id(),
                 command.turnId(),
+                command.taskKind(),
                 modelSnapshot,
                 config.maxSteps(),
                 config.maxOutputTokens(),

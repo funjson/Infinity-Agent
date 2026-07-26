@@ -1,11 +1,18 @@
 # Codex Runtime 对齐分析与 Infinity Agent 映射
 
+> 阶段 11 的 Subagent、ReviewTask 与根树控制语义见
+> [`S11-CODEX-SUBAGENT-MAPPING.md`](S11-CODEX-SUBAGENT-MAPPING.md)；阶段 12 的生产治理
+> 边界见 [`S12-PRODUCTION-GOVERNANCE-MAPPING.md`](S12-PRODUCTION-GOVERNANCE-MAPPING.md)。
+> 阶段 1—12 的整体复杂度和偏差审计见
+> [`ARCHITECTURE-AUDIT-S12.md`](ARCHITECTURE-AUDIT-S12.md)。
+
 ## 说明
 
 本文以 OpenAI Codex 公开仓库的 Runtime 代码为设计参考。目标是复刻其可观察的工程语义，而不是逐行翻译 Rust 实现，也不声称覆盖 Codex 闭源云控制面。
 
-分析基线固定为 OpenAI `codex` 仓库提交
-`5c0e582c59892dbec89af78ae62c784d3da6c9cb`。主要证据来自下列公开路径：
+早期 Runtime 分析基线为 OpenAI `codex` 仓库提交
+`5c0e582c59892dbec89af78ae62c784d3da6c9cb`；阶段 11—12 复核基线更新为
+`21db216db05d13713f09189fc44872d22cf47fc4`。主要证据来自下列公开路径：
 
 ```text
 codex-rs/protocol/src/protocol.rs

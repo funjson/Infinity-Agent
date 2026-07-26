@@ -411,53 +411,86 @@ Web/RAG/知识库只定义真实 Provider SPI，没有配置实现时不注册�
 本轮已完成生产源码真实编译，但未运行 MCP Server、真实 Web/RAG 或工具选择评测。详细映射与
 待执行矩阵见 `S10-CODEX-EXTENSIONS-MAPPING.md` 和 `S10-ACCEPTANCE.md`。
 
-## 阶段 11：Git Worktree、交付与多 Agent
+## 阶段 11：Codex Subagent、ReviewTask 与隔离工作区（实现完成，待场景验收）
 
 ### Codex 对齐目标
 
 ```text
-Worktree Isolation
-Parent/Child Agent
-Mailbox
+AgentControl / Parent-Child Thread Tree
+spawn_agent / send_message / followup_task
+wait_agent / list_agents / interrupt_agent
+History Fork
+Shared Agent Limits
 Review Task
-Commit/PR Delivery
+Host Worktree Isolation
 ```
 
-### 范围
+### 已实现范围
 
-- 独立 Git Worktree；
-- Parent/Child Task DAG；
-- Inter-Agent Mailbox；
-- Review Task；
-- Commit、Push、PR；
-- CI 状态；
-- 子代理预算和并发限制。
+- 子代理是完整 `AgentThread` 和 Agent Runtime，不是普通函数或通用 Task DAG 节点；
+- 根 Agent 树持久化父子关系、规范任务路径、总量、嵌套深度和共享执行许可；
+- 只公开 Codex v2 的六个协作工具，不增加通用编排动作；
+- `send_message` 只写 Mailbox；`followup_task` 按活动状态选择 Steer 或新 Turn；
+- `wait_agent` 返回紧凑游标信息，不把消息正文作为工具结果重复塞入上下文；
+- 历史支持 none/all/last N，当前以过滤后的低信任上下文片段回放；
+- Git Worktree 路径由控制面配置和子 Thread ID 推导，模型不能提供绝对路径或 Git 参数；
+- 控制面重启从持久化节点恢复 Worktree 注册，无法恢复时失败关闭；
+- `TaskKind.REVIEW` 使用独立 `ReviewSessionTask`，工具目录只保留只读并排除协作工具；
+- 根树并发达到上限时可取消等待共享许可，不把瞬时背压直接判定为失败。
+
+Worktree 供应和 MySQL 根树存储是 **Infinity 工程适配**。Commit/Push 继续使用阶段五的受控
+执行工具、Policy 和 Approval；PR/CI 只有配置真实 MCP 或连接器时存在，不在 Runtime 中伪造
+GitHub 产品能力。
 
 ### 验收标准
 
-- 子 Agent 不共享可写目录；
-- Mailbox 当前 Turn/下一 Turn 语义确定；
-- 父 Agent 可拒绝子 Agent 结果；
-- Commit 只包含当前任务变更；
-- Push/PR 经权限策略；
-- 失败子任务可独立恢复或取消。
+- 子 Agent 不共享可写目录，重启后不会回退到父目录；
+- Mailbox 当前 Turn/下一 Turn 语义确定且幂等；
+- 路径、总量、深度和执行许可在持久化层原子裁决；
+- 中断与完成竞争只有一个终态，晚到回调不重复完成；
+- REVIEW 不能看到写入、网络或协作工具；
+- Commit/Push 经既有 Policy；PR/CI 仅在真实外部能力存在时验收。
 
-## 阶段 12：生产硬化
+详细映射与待执行矩阵见 `S11-CODEX-SUBAGENT-MAPPING.md` 和 `S11-ACCEPTANCE.md`。
 
-### 范围
+## 阶段 12：生产治理（实现基线完成，待基础设施验收）
 
-- 多租户；
-- Secret Broker；
-- Kubernetes Worker；
-- OpenTelemetry；
-- 成本与配额；
-- Evals；
-- 模型灰度与回滚；
-- 安全审计。
+### Codex 参考边界
+
+```text
+Shared Agent / Rollout Budget
+Runtime Observability
+Capability and Secret Boundaries
+Agent Evals
+```
+
+多租户表、Kubernetes、Secret Broker、企业计费和灰度系统不能从 Codex 开源 Core 证明，
+均明确标记为 **Infinity 工程适配**。
+
+### 已实现范围
+
+- Thread 固定 `TenantRef`，同步入口和后台恢复的租户来源分离；
+- Facade 跨租户查询失败关闭，配额和用量按租户持久化；
+- Task 并发 lease、每日 Token/成本累计和模型价格策略；
+- Usage 稳定事件 ID 防止重试或晚到回调重复计费；
+- Task 级 `SecretBroker` 端口，值不持久化；
+- Runtime Telemetry SPI 与 Micrometer/OpenTelemetry 适配；
+- 固定 Eval 证据、模型版本激活和回滚门禁；
+- 不含明文 Secret、root 容器和 Docker Socket 的 Kubernetes 安全模板；
+- 既有 Tool Ledger、Approval、Rollout 与 Governance Audit 共同还原授权和执行路径。
 
 ### 验收标准
 
 - 租户数据和凭证隔离；
-- Token、时间、成本和并发均有硬上限；
+- 并发配额原子，Token/成本幂等计量且后续调用可阻断；
+- Secret 值不进入日志、数据库、Rollout 和审计；
 - 模型或 Prompt 升级必须通过固定 Evals；
-- 审计可还原每个 Tool 的授权和执行路径。
+- 审计可联合还原每个 Tool 的授权和执行路径；
+- Kubernetes 安全边界在目标集群真实验证。
+
+一次已经发出的供应商调用可能造成最多一次用量超调；没有精确 tokenizer 和供应商预授权协议
+时，不宣称成本能够零超调。详细边界和测试矩阵见
+`S12-PRODUCTION-GOVERNANCE-MAPPING.md` 与 `S12-ACCEPTANCE.md`。
+
+阶段 1—12 的整体 Codex 对齐、复杂度、异步和重复校验审计见
+`ARCHITECTURE-AUDIT-S12.md`。

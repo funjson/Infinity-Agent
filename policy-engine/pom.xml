@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.infinityagent</groupId>
         <artifactId>infinity-agent-parent</artifactId>
-        <version>0.8.0-SNAPSHOT</version>
+        <version>0.10.0-SNAPSHOT</version>
     </parent>
     <artifactId>policy-engine</artifactId>
     <name>Infinity Agent 策略引擎</name>

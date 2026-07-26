@@ -19,6 +19,12 @@ server:
   shutdown: graceful
 
 management:
+  tracing:
+    sampling:
+      probability: ${INFINITY_OTEL_SAMPLING_PROBABILITY:0.1}
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
   endpoints:
     web:
       exposure:
@@ -69,6 +75,27 @@ infinity:
       recovery-scan-interval: ${INFINITY_AGENT_RECOVERY_SCAN_INTERVAL:10s}
       max-concurrent-tasks: ${INFINITY_AGENT_MAX_CONCURRENT_TASKS:8}
       submission-queue-capacity: ${INFINITY_AGENT_SUBMISSION_QUEUE_CAPACITY:512}
+
+    # 多租户请求头只能由可信认证网关注入；默认关闭并使用 default 单租户。
+    governance:
+      trusted-tenant-header-enabled: ${INFINITY_TRUSTED_TENANT_HEADER_ENABLED:false}
+      tenant-header-name: ${INFINITY_TENANT_HEADER_NAME:X-Infinity-Tenant}
+      maximum-concurrent-tasks: ${INFINITY_TENANT_MAXIMUM_CONCURRENT_TASKS:8}
+      daily-input-tokens: ${INFINITY_TENANT_DAILY_INPUT_TOKENS:10000000}
+      daily-output-tokens: ${INFINITY_TENANT_DAILY_OUTPUT_TOKENS:2000000}
+      daily-cost-micros: ${INFINITY_TENANT_DAILY_COST_MICROS:100000000}
+      maximum-task-duration: ${INFINITY_TENANT_MAXIMUM_TASK_DURATION:4h}
+      deadline-scan-interval: ${INFINITY_TENANT_DEADLINE_SCAN_INTERVAL:1m}
+      # 生产环境按 provider/model 配置每百万 Token 的微单位价格。
+      model-prices: {}
+
+    # 关闭时不注册协作工具，也不会创建 Worktree。开启前必须确保工作区是 Git 仓库。
+    collaboration:
+      enabled: ${INFINITY_COLLABORATION_ENABLED:false}
+      maximum-agents: ${INFINITY_COLLABORATION_MAXIMUM_AGENTS:16}
+      maximum-depth: ${INFINITY_COLLABORATION_MAXIMUM_DEPTH:3}
+      maximum-concurrent: ${INFINITY_COLLABORATION_MAXIMUM_CONCURRENT:4}
+      worktree-root: ${INFINITY_COLLABORATION_WORKTREE_ROOT:.infinity-agent/worktrees}
 
     # 写工具默认不注册。启用时 Control Plane 只调用独立 Worker，绝不在本进程运行模型命令。
     execution:

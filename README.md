@@ -7,8 +7,8 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 ## 当前版本
 
 ```text
-版本：0.8.0-SNAPSHOT
-当前工作分支：s6（阶段 8—10 长任务上下文与扩展能力）
+版本：0.10.0-SNAPSHOT
+当前工作分支：s6（阶段 11—12 Subagent 与生产治理）
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -39,6 +39,8 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 | `agent-skills` | Skill 元数据发现与 `SKILL.md` 渐进加载 | [模块说明](agent-skills/README.md) |
 | `context-source-spi` | Web、RAG 和知识源的受控 Context Source 契约 | [模块说明](context-source-spi/README.md) |
 | `agent-mcp` | 官方 MCP Java SDK 客户端与统一 AgentTool 适配 | [模块说明](agent-mcp/README.md) |
+| `agent-collaboration` | Codex v2 Subagent 树、Mailbox、共享限制和六个协作工具 | [模块说明](agent-collaboration/README.md) |
+| `production-governance` | 租户、配额、成本、Secret、Evals 和发布治理 | [模块说明](production-governance/README.md) |
 | `model-spi` | Provider 无关模型请求、消息、输出和异常 | [模块说明](model-spi/README.md) |
 | `tool-spi` | 工具定义、副作用、并行性、幂等性和结果 | [模块说明](tool-spi/README.md) |
 | `execution-spi` | 独立执行网关、沙箱配置、进程与补丁协议 | [模块说明](execution-spi/README.md) |
@@ -62,6 +64,7 @@ control-plane
   ├── model-openai
   ├── agent-rollout / agent-goal / agent-compaction / agent-memory
   ├── agent-skills / context-source-spi / agent-mcp
+  ├── agent-collaboration / production-governance
   ├── workspace-core / tools-repository / tools-execution
   ├── execution-spi / policy-engine
   └── store-mysql
@@ -71,6 +74,11 @@ worker → sandbox-docker → execution-spi
 tools-repository / tools-execution
   ├── tool-spi / execution-spi
   └── workspace-core
+
+agent-collaboration
+  ├── agent-runtime / agent-domain
+  ├── tool-spi
+  └── production-governance（控制面适配）
 
 agent-runtime
   ├── infinity-common-logging
@@ -225,6 +233,37 @@ MySQL Summary/Document/Citation 是多 JVM **Infinity 工程适配**。详细映
 
 详细映射见 [阶段十 Codex Extensions 映射](docs/S10-CODEX-EXTENSIONS-MAPPING.md)。
 
+## 阶段十一能力
+
+阶段十一按 Codex 多代理 v2 实现 Subagent，而不是自由扩展通用多 Agent 平台：
+
+- `AgentControl` 维护根树、父子关系、规范路径、总量、深度和共享执行许可；
+- 只公开 `spawn_agent/send_message/followup_task/wait_agent/list_agents/interrupt_agent`；
+- 子代理运行完整 Thread、Turn 和 Runtime，并使用独立 Git Worktree；
+- `send_message` 不启动空闲 Agent，`followup_task` 才触发 Steer 或新 Turn；
+- 历史 fork 支持 none/all/last N，供应商私有状态不继承；
+- `TaskKind.REVIEW` 使用独立 `ReviewSessionTask` 和只读工具目录；
+- 控制面重启恢复 Worktree 注册，终态 CAS 防止晚到完成覆盖中断。
+
+Worktree 供应和 MySQL 根树存储是 **Infinity 工程适配**。详细映射见
+[阶段十一 Codex Subagent 映射](docs/S11-CODEX-SUBAGENT-MAPPING.md)。
+
+## 阶段十二能力
+
+阶段十二增加生产治理基线：
+
+- Thread 固定租户，后台任务从持久化事实恢复租户；
+- Task 并发、每日 Token/成本和模型价格策略；
+- 用量事件幂等，Secret 使用 Task 级短期租约且值不持久化；
+- Runtime Telemetry SPI 与 Micrometer/OpenTelemetry 适配；
+- 固定 Eval 证据、模型版本激活和回滚门禁；
+- 控制面/Worker 分离的 Kubernetes 安全模板。
+
+Codex 公开 Core 无法证明其多租户表、Kubernetes、Secret Broker 和企业计费实现；上述部分均为
+**Infinity 工程适配**。详细边界见
+[阶段十二生产治理映射](docs/S12-PRODUCTION-GOVERNANCE-MAPPING.md) 和
+[阶段十二全局架构审计](docs/ARCHITECTURE-AUDIT-S12.md)。
+
 ## Runtime 主流程
 
 ```text
@@ -324,6 +363,14 @@ docker compose up -d mysql
 - [阶段六验收标准与测试矩阵](docs/S6-ACCEPTANCE.md)
 - [阶段七 Codex Goal 映射](docs/S7-CODEX-GOAL-MAPPING.md)
 - [阶段七验收标准与测试矩阵](docs/S7-ACCEPTANCE.md)
+- [阶段八 Codex Compaction 映射](docs/S8-CODEX-COMPACTION-MAPPING.md)
+- [阶段九 Codex Memory 映射](docs/S9-CODEX-MEMORY-MAPPING.md)
+- [阶段十 Codex Extensions 映射](docs/S10-CODEX-EXTENSIONS-MAPPING.md)
+- [阶段十一 Codex Subagent 映射](docs/S11-CODEX-SUBAGENT-MAPPING.md)
+- [阶段十一验收标准](docs/S11-ACCEPTANCE.md)
+- [阶段十二生产治理映射](docs/S12-PRODUCTION-GOVERNANCE-MAPPING.md)
+- [阶段十二验收标准](docs/S12-ACCEPTANCE.md)
+- [阶段十二全局架构审计](docs/ARCHITECTURE-AUDIT-S12.md)
 - [阶段四验收标准](docs/PHASE-4-ACCEPTANCE.md)
 - [阶段四变更记录](docs/CHANGELOG-S4.md)
 - [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)

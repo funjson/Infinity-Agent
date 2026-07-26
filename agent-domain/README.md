@@ -81,7 +81,8 @@ AgentThread
 
 | 类 | 职责 |
 |---|---|
-| `AgentThread` | 可持续接收多个 Turn 的会话聚合，保存 Provider、模型、工作区绑定和会话级状态。 |
+| `AgentThread` | 可持续接收多个 Turn 的会话聚合，保存租户、Provider、模型、工作区绑定和会话级状态。 |
+| `TenantRef` | Thread 创建时固定的稳定租户标识；后台任务不能依赖 HTTP ThreadLocal 恢复租户。 |
 | `ThreadStatus` | 定义会话的创建、空闲、运行、恢复、失败和归档状态。 |
 | `AgentTurn` | 一次显式用户输入或 Runtime 内部 contextual input 到 Agent 终止响应之间的持久化轮次。 |
 | `TurnStatus` | 定义轮次的创建、运行、恢复、等待、完成、失败、中断等状态。 |

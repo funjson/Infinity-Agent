@@ -24,6 +24,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import dev.infinityagent.skills.service.SkillCatalog;
+import dev.infinityagent.collaboration.CollaborationStore;
+import dev.infinityagent.controlplane.collaboration.MailboxWorldStateProvider;
 
 /**
  * 组装阶段四工作区注册、项目指令、文件检索和世界状态上下文。
@@ -196,7 +198,8 @@ public class WorkspaceConfiguration {
             GoalService goalService,
             MemoryStore memoryStore,
             InfinityMemoryProperties memoryProperties,
-            ObjectProvider<SkillCatalog> skillCatalogProvider
+            ObjectProvider<SkillCatalog> skillCatalogProvider,
+            ObjectProvider<CollaborationStore> collaborationStoreProvider
     ) {
         WorldStateProvider repository = new RepositoryWorldStateProvider(
                 workspaceResolver,
@@ -217,6 +220,10 @@ public class WorkspaceConfiguration {
                         skillCatalog
                 );
         // 当前 Goal 是显式、实时状态，优先级高于历史记忆和 Skill 元数据。
-        return new GoalWorldStateProvider(withSkills, goalService);
+        WorldStateProvider withGoal = new GoalWorldStateProvider(withSkills, goalService);
+        CollaborationStore collaborationStore = collaborationStoreProvider.getIfAvailable();
+        return collaborationStore == null
+                ? withGoal
+                : new MailboxWorldStateProvider(withGoal, collaborationStore);
     }
 }

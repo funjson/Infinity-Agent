@@ -1,6 +1,7 @@
 package dev.infinityagent.domain.thread;
 
 import dev.infinityagent.domain.model.ModelRef;
+import dev.infinityagent.domain.tenant.TenantRef;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
 import java.time.Instant;
 import java.util.Objects;
@@ -12,6 +13,7 @@ import java.util.UUID;
  */
 public record AgentThread(
         UUID id,
+        TenantRef tenantRef,
         ModelRef modelRef,
         WorkspaceRef workspaceRef,
         ThreadStatus status,
@@ -64,6 +66,7 @@ public record AgentThread(
      */
     public AgentThread {
         Objects.requireNonNull(id, "id must not be null");
+        Objects.requireNonNull(tenantRef, "tenantRef 不能为空");
         Objects.requireNonNull(modelRef, "modelRef must not be null");
         Objects.requireNonNull(workspaceRef, "workspaceRef must not be null");
         Objects.requireNonNull(status, "status must not be null");
@@ -77,7 +80,7 @@ public record AgentThread(
      * 创建新的领域对象并持久化其初始状态。
      */
     public static AgentThread create(UUID id, ModelRef modelRef, Instant now) {
-        return create(id, modelRef, WorkspaceRef.defaultRef(), now);
+        return create(id, TenantRef.defaultRef(), modelRef, WorkspaceRef.defaultRef(), now);
     }
 
     /**
@@ -95,8 +98,29 @@ public record AgentThread(
             WorkspaceRef workspaceRef,
             Instant now
     ) {
+        return create(id, TenantRef.defaultRef(), modelRef, workspaceRef, now);
+    }
+
+    /**
+     * 创建绑定租户、模型和工作区的新 Agent Thread。
+     *
+     * @param id 会话标识
+     * @param tenantRef 认证租户边界
+     * @param modelRef 模型引用
+     * @param workspaceRef 工作区引用
+     * @param now 创建时间
+     * @return 新建会话
+     */
+    public static AgentThread create(
+            UUID id,
+            TenantRef tenantRef,
+            ModelRef modelRef,
+            WorkspaceRef workspaceRef,
+            Instant now
+    ) {
         return new AgentThread(
                 id,
+                tenantRef,
                 modelRef,
                 workspaceRef,
                 ThreadStatus.CREATED,
@@ -117,7 +141,16 @@ public record AgentThread(
         if (!allowedTargets(status).contains(target)) {
             throw new IllegalStateException("Illegal thread transition: " + status + " -> " + target);
         }
-        return new AgentThread(id, modelRef, workspaceRef, target, version + 1, createdAt, now);
+        return new AgentThread(
+                id,
+                tenantRef,
+                modelRef,
+                workspaceRef,
+                target,
+                version + 1,
+                createdAt,
+                now
+        );
     }
 
     /**

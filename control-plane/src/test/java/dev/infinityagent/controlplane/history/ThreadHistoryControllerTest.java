@@ -78,7 +78,7 @@ class ThreadHistoryControllerTest {
                 new ThreadRollbackResult(13, 2, 2)
         );
 
-        MvcResult response = fixture.mockMvc().perform(post(
+        fixture.mockMvc().perform(post(
                         "/api/v1/threads/{threadId}/history/rollback",
                         threadId
                 )
@@ -114,7 +114,7 @@ class ThreadHistoryControllerTest {
                 )
         );
 
-        fixture.mockMvc().perform(post(
+        MvcResult response = fixture.mockMvc().perform(post(
                         "/api/v1/threads/{threadId}/history/rollback",
                         threadId
                 )

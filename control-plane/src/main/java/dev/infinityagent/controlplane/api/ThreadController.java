@@ -75,6 +75,18 @@ public class ThreadController {
     }
 
     /**
+     * 启动一个受只读工具目录约束的独立 ReviewTask。
+     */
+    @PostMapping("/{threadId}/reviews")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public SubmissionResponse submitReview(
+            @PathVariable UUID threadId,
+            @Valid @RequestBody ReviewRequest request
+    ) {
+        return SubmissionResponse.from(facade.submitReview(threadId, request.scope()));
+    }
+
+    /**
      * 向指定的活动 Turn 显式追加 Steer 输入。
      */
     @PostMapping("/{threadId}/turns/{expectedTurnId}/steer")
@@ -101,6 +113,20 @@ public class ThreadController {
             @Size(max = WorkspaceRef.MAX_WORKSPACE_ID_LENGTH) String workspaceId,
             @Size(max = WorkspaceRef.MAX_WORKING_DIRECTORY_LENGTH) String workingDirectory
     ) {
+    }
+
+    /**
+     * 描述 ReviewTask 的可选审查范围。
+     *
+     * @param scope 审查范围或补充要求
+     */
+    public record ReviewRequest(@Size(max = 16_384) String scope) {
+        /**
+         * 保留可选审查范围；空值由应用服务转换为默认全量审查。
+         */
+        public ReviewRequest {
+            // Bean Validation 负责长度；应用服务负责空值默认语义。
+        }
     }
     /**
      * 描述提交给 Agent Thread 的原始用户消息；正文限制由统一 {@code RunTurnCommand} 校验。

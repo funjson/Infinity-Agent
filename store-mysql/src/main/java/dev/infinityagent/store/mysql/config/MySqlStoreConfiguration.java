@@ -7,6 +7,8 @@ import dev.infinityagent.rollout.history.ThreadRollbackStore;
 import dev.infinityagent.rollout.store.RolloutStore;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.tool.ToolActivationStore;
+import dev.infinityagent.collaboration.CollaborationStore;
+import dev.infinityagent.governance.GovernanceStore;
 import dev.infinityagent.store.mysql.repository.MySqlApprovalStore;
 import dev.infinityagent.store.mysql.repository.MySqlAgentStateStore;
 import dev.infinityagent.store.mysql.repository.MySqlEventOutboxStore;
@@ -16,11 +18,14 @@ import dev.infinityagent.store.mysql.repository.MySqlPlanStore;
 import dev.infinityagent.store.mysql.repository.MySqlRolloutStore;
 import dev.infinityagent.store.mysql.repository.MySqlThreadRollbackStore;
 import dev.infinityagent.store.mysql.repository.MySqlToolActivationStore;
+import dev.infinityagent.store.mysql.repository.MySqlCollaborationStore;
+import dev.infinityagent.store.mysql.repository.MySqlGovernanceStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * 注册基于 Spring JDBC 事务的 MySQL 状态存储实现。
@@ -173,6 +178,36 @@ public class MySqlStoreConfiguration {
         return new MySqlToolActivationStore(
                 jdbcTemplate,
                 new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建跨节点共享的子代理树、执行许可和 Mailbox 存储。
+     */
+    @Bean
+    CollaborationStore collaborationStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlCollaborationStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建租户配额、成本、审计和模型发布治理存储。
+     */
+    @Bean
+    GovernanceStore governanceStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager,
+            JsonMapper jsonMapper
+    ) {
+        return new MySqlGovernanceStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager),
+                jsonMapper
         );
     }
 }
