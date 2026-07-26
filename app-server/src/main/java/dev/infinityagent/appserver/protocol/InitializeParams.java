@@ -12,8 +12,8 @@ public record InitializeParams(ClientInfo clientInfo, int protocolVersion) {
     /** 校验初始化参数和当前唯一支持的协议版本。 */
     public InitializeParams {
         Objects.requireNonNull(clientInfo, "clientInfo 不能为空");
-        if (protocolVersion != 1) {
-            throw new IllegalArgumentException("当前只支持协议版本 1");
+        if (protocolVersion != 2) {
+            throw new IllegalArgumentException("当前只支持协议版本 2");
         }
     }
 }

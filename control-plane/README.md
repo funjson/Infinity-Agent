@@ -88,8 +88,8 @@ dev.infinityagent.controlplane
 | `OutboxDeliveryMonitor` | 把 MySQL Outbox 提交事实转换为本 JVM SSE 唤醒通知。 |
 | `EventStreamConfiguration` | 注册 SSE 服务和 Outbox 后台分发器。 |
 | `ThreadEventSignal` | 统一 Outbox 对 SSE 与 App Server 的提交后唤醒端口，不携带事件正文。 |
-| `AppServerConfiguration` | 在显式启用时组装 App Server 后端、事件桥和 stdio Runtime。 |
-| `ControlPlaneAppServerBackend` | 把协议请求映射到 `AgentFacade` 与 `ApprovalApplicationService`，不复制 Runtime 状态机。 |
+| `AppServerConfiguration` | 在显式启用时组装 App Server 后端、模型目录、事件桥和 stdio Runtime。 |
+| `ControlPlaneAppServerBackend` | 把协议请求映射到 `AgentFacade` 与 `ApprovalApplicationService`，并把内部 `ModelInfo` 脱敏投影为客户端目录；不复制 Runtime 状态机。 |
 | `AppServerEventBridge` | 把已提交 Item 唤醒与模型文本 delta 转发给当前连接；连接外不缓存正文。 |
 | `AppServerRuntime` | 在 Spring 生命周期中阻塞运行单个 stdio 会话，并在 EOF 或关闭时释放资源。 |
 | `GoalConfiguration` | 注册 Goal/Plan 服务、四个模型工具、revision fence、usage tracker、Turn Error Listener 与 continuation。 |
@@ -151,7 +151,9 @@ Windows 客户端以以下参数启动同一个控制面可执行 Jar：
 --spring.main.banner-mode=off
 ```
 
-该模式占用 stdin/stdout 运行 JSONL，并使用 `logback-app-server.xml` 把日志固定到 stderr。
+该模式占用 stdin/stdout 运行 JSONL，并使用 `logback-app-server.xml` 把日志固定到 stderr
+和 `INFINITY_APP_LOG_DIR` 指定的 UTF-8 滚动文件。单文件上限 8 MB、总量上限 64 MB、
+最多保留 7 天；stdout 始终只承载协议。
 `AppServerRuntime` 阻塞读取协议；现有 Runtime Scheduler 继续执行长任务，不创建第二套业务
 执行器。EOF 或 shutdown 后关闭 Spring 容器，数据库连接池、Outbox、治理监视器和 Runtime
 资源都通过原生命周期释放。

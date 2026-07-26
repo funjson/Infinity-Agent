@@ -8,7 +8,7 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 
 ```text
 版本：0.10.0-SNAPSHOT
-当前工作分支：app-server（C1 App Server 与 C2 Windows 客户端）
+当前工作分支：client-c3（Windows 客户端 C3 可测试与可观察基线）
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -45,7 +45,7 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 | `tool-spi` | 工具定义、副作用、并行性、幂等性和结果 | [模块说明](tool-spi/README.md) |
 | `execution-spi` | 独立执行网关、沙箱配置、进程与补丁协议 | [模块说明](execution-spi/README.md) |
 | `policy-engine` | 参数级权限、Policy 决策与持久化 Approval 契约 | [模块说明](policy-engine/README.md) |
-| `app-server` | 面向富客户端的 stdio JSONL 协议、Thread/Turn 操作、Item 订阅与审批请求 | [模块说明](app-server/README.md) |
+| `app-server` | 面向富客户端的协议 v2、模型目录、stdio JSONL、Thread/Turn、Item 与审批请求 | [模块说明](app-server/README.md) |
 | `agent-runtime` | Submission、Scheduler、Harness、Step、Tool 和 Recovery | [模块说明](agent-runtime/README.md) |
 | `model-fake` | 确定性和脚本化测试模型 | [模块说明](model-fake/README.md) |
 | `model-openai` | OpenAI Responses 与 Chat Completions 双协议适配 | [模块说明](model-openai/README.md) |
@@ -56,7 +56,7 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 | `worker` | 独立执行服务、工作区注册与 Worker 内部认证 | [模块说明](worker/README.md) |
 | `store-mysql` | MySQL 状态、Lease、Rollout、审批、Goal/Plan 和输入队列 | [模块说明](store-mysql/README.md) |
 | `control-plane` | Spring Boot 4 API、Bean 组装、启动恢复和 Logback | [模块说明](control-plane/README.md) |
-| `client-windows` | Electron 主进程、受限 IPC 与 React Windows 客户端；不进入 Maven Reactor | [模块说明](client-windows/README.md) |
+| `client-windows` | Electron 主进程、Attempt 隔离 Reducer、诊断日志与 React Windows 客户端；不进入 Maven Reactor | [模块说明](client-windows/README.md) |
 
 核心依赖方向：
 
@@ -295,7 +295,7 @@ Codex 公开 Core 无法证明其多租户表、Kubernetes、Secret Broker 和�
 [阶段十二生产治理映射](docs/S12-PRODUCTION-GOVERNANCE-MAPPING.md) 和
 [阶段十二全局架构审计](docs/ARCHITECTURE-AUDIT-S12.md)。
 
-## App Server C1 与 Windows 客户端 C2
+## App Server 协议 v2 与 Windows 客户端 C3
 
 本阶段在现有 Runtime 和控制面之上增加 Codex 风格的本地富客户端边界：
 
@@ -303,6 +303,9 @@ Codex 公开 Core 无法证明其多租户表、Kubernetes、Secret Broker 和�
   模型文本 delta 和服务端 Approval 请求；
 - stdio 使用有界 JSONL 读写，stdout 只承载协议，业务日志由 Logback 写入 stderr；
 - 客户端恢复以持久化 Item sequence 为准，delta 只降低显示延迟；
+- 模型重试按 Attempt 隔离，失败尝试的部分正文不会拼入后续成功结果；
+- `model/list` 只枚举已启用且登记的脱敏模型目录；
+- 客户端诊断面板和有界 UTF-8 文件日志支持本地问题定位；
 - `client-windows` 使用 Electron Main 管理唯一 Java 子进程，Preload 暴露窄 IPC，
   React Renderer 不获得 Node、Shell、文件系统或供应商凭证；
 - 生产安装包必须携带构建时验证的 Java 21+ Windows x64 JRE，不依赖或修改用户系统 Java；
@@ -311,7 +314,7 @@ Codex 公开 Core 无法证明其多租户表、Kubernetes、Secret Broker 和�
 Electron、MySQL Outbox 唤醒和本地 JRE 打包属于 **Infinity 工程适配**；Thread、Turn、Item、
 Steer、Interrupt 和 Approval 保持 Codex App Server 的公开参考语义。详细说明见
 [App Server 与 Windows 客户端设计](docs/APP-SERVER-WINDOWS-CLIENT.md) 和
-[C2 验收标准](docs/APP-SERVER-C2-ACCEPTANCE.md)。
+[C3 验收标准](docs/APP-SERVER-C3-ACCEPTANCE.md)。
 
 ## Runtime 主流程
 
@@ -421,7 +424,7 @@ docker compose up -d mysql
 - [阶段十二验收标准](docs/S12-ACCEPTANCE.md)
 - [阶段十二全局架构审计](docs/ARCHITECTURE-AUDIT-S12.md)
 - [App Server 与 Windows 客户端设计](docs/APP-SERVER-WINDOWS-CLIENT.md)
-- [App Server C2 验收标准](docs/APP-SERVER-C2-ACCEPTANCE.md)
+- [App Server C3 验收标准](docs/APP-SERVER-C3-ACCEPTANCE.md)
 - [阶段四验收标准](docs/PHASE-4-ACCEPTANCE.md)
 - [阶段四变更记录](docs/CHANGELOG-S4.md)
 - [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)

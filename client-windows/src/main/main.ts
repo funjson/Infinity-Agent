@@ -1,9 +1,11 @@
 import path from "node:path";
-import { BrowserWindow, app, ipcMain, shell } from "electron";
+import { BrowserWindow, app, clipboard, ipcMain, shell } from "electron";
+import type { DiagnosticContextUpdate } from "../shared/protocol.js";
 import { AppServerHost } from "./app-server-host.js";
 
 const host = new AppServerHost();
 let mainWindow: BrowserWindow | undefined;
+let cleanupBeforeQuit = false;
 
 /**
  * 创建安全的单窗口 Renderer。
@@ -70,6 +72,22 @@ function registerIpc(): void {
   ipcMain.handle("app-server:start", () => host.start());
   ipcMain.handle("app-server:stop", () => host.stop());
   ipcMain.handle("app-server:status", () => host.status());
+  ipcMain.handle("app-server:diagnostics", () => host.diagnosticsSnapshot());
+  ipcMain.handle(
+    "app-server:diagnostic-context",
+    (_event, update: DiagnosticContextUpdate) => host.reportDiagnosticContext(update)
+  );
+  ipcMain.handle("app-server:copy-diagnostics", () => {
+    // 快照只包含安全标识、计数、错误分类和受控日志，不包含业务正文。
+    clipboard.writeText(JSON.stringify(host.diagnosticsSnapshot(), null, 2));
+  });
+  ipcMain.handle("app-server:open-log-directory", async () => {
+    await host.ensureLogDirectory();
+    const error = await shell.openPath(host.logDirectory());
+    if (error) {
+      throw new Error("无法打开日志目录");
+    }
+  });
   ipcMain.handle(
     "app-server:request",
     (_event, method: string, params: unknown) => host.request(method, params)
@@ -103,10 +121,14 @@ if (!singleInstance) {
     createWindow();
   });
   app.on("before-quit", (event) => {
-    if (host.status() !== "stopped" && host.status() !== "stopping") {
-      event.preventDefault();
-      void host.stop().finally(() => app.quit());
+    if (cleanupBeforeQuit || host.status() === "stopped") {
+      return;
     }
+    event.preventDefault();
+    cleanupBeforeQuit = true;
+    // 关闭最多执行一次。即使本机策略阻止最终进程终止，也不能反复触发 before-quit
+    // 形成退出循环；AppServerHost 已经先尝试 shutdown、进程树终止和直接 JVM 终止。
+    void host.stop().finally(() => app.quit());
   });
   app.on("window-all-closed", () => app.quit());
 }

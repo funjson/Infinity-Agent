@@ -10,7 +10,9 @@
     "clean:main": "node scripts/clean-main-output.mjs",
     "dev:electron": "npm run clean:main && tsc -p tsconfig.main.json && electron .",
     "build": "npm run clean:main && tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json && vite build",
-    "test": "vitest run",
+    "test": "vitest run --config vitest.config.ts",
+    "test:e2e": "npm run build && playwright test",
+    "verify": "npm test && npm run build && playwright test",
     "prepare:runtime": "node scripts/prepare-runtime.mjs",
     "package:win": "npm run prepare:runtime && npm run build && electron-builder --win nsis"
   },
@@ -19,6 +21,7 @@
     "react-dom": "19.2.8"
   },
   "devDependencies": {
+    "@playwright/test": "1.62.0",
     "@types/node": "26.1.1",
     "@types/react": "19.2.17",
     "@types/react-dom": "19.2.3",

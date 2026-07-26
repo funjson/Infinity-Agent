@@ -3,7 +3,7 @@
 ## 1. 模块职责
 
 `app-server` 是 Agent Runtime 与本地富客户端之间的协议边界。它参考 Codex App
-Server 的公开语义，提供初始化协商、Thread/Turn 操作、Item 通知、模型增量和人工审批。
+Server 的公开语义，提供初始化协商、模型目录、Thread/Turn 操作、Item 通知、模型增量和人工审批。
 
 本模块不实现 Agent Loop，不直接访问 MySQL，也不持有模型凭证。实际业务操作通过
 `AppServerBackend` 端口交给控制面的应用服务完成。
@@ -46,6 +46,9 @@ Agent Runtime / Store / Worker
 | `ClientInfo` | 客户端名称和版本。 |
 | `InitializeParams` | 初始化请求及协议版本。 |
 | `InitializeResult` | 服务端版本、平台和能力协商结果。 |
+| `ModelListResult` | `model/list` 的稳定目录页；C3 暂无分页，`nextCursor` 固定为空。 |
+| `ModelView` | 仅包含 Provider、Model、协议和客户端所需能力的脱敏模型投影。 |
+| `ModelCapabilitiesView` | 函数工具、并行工具、严格工具 Schema 和推理状态回放能力。 |
 | `ThreadStartParams` | 新 Thread 的供应商、模型和工作区输入。 |
 | `ThreadReadParams` | 带 Item 游标的 Thread 读取输入。 |
 | `ThreadListParams` | 有界 Thread 列表输入。 |
@@ -58,7 +61,7 @@ Agent Runtime / Store / Worker
 | `TurnView` | 客户端安全的 Turn 投影。 |
 | `SubmissionView` | START 或 STEER 的异步提交回执。 |
 | `AgentItemView` | 持久化 Item 的客户端安全投影。 |
-| `ModelDeltaView` | 非恢复事实的实时模型文本增量。 |
+| `ModelDeltaView` | 非恢复事实的实时模型文本增量；完整身份包括 Task、Step、Attempt、输出索引与内容索引。 |
 | `PermissionView` | 审批界面展示的权限种类、动作和资源。 |
 | `ApprovalView` | 服务端主动审批请求的客户端投影。 |
 | `ApprovalDecisionParams` | 客户端审批结果和可选授权范围。 |
@@ -70,13 +73,15 @@ initialize
     ↓
 initialized
     ↓
+model/list
+    ↓
 thread/start 或 thread/list
     ↓
 thread/subscribe
     ↓
 turn/start
     ↓
-item/completed 与 agentMessage/delta
+item/completed 与 item/agentMessage/delta
     ↓
 turn/completed
 ```
@@ -91,13 +96,15 @@ App Server 不再创建第二套任务调度器。
 - 只有一个写线程可以写 stdout，避免 JSON 行交错。
 - 模型 delta 在队列饱和时可以丢弃；持久化 Item 无法可靠发送时关闭连接，客户端重连后按
   sequence 回放。
+- 协议版本 2 不保留旧 `agentMessage/delta` 分支；客户端必须使用
+  `item/agentMessage/delta`，并以 `item/completed` 中的 `MODEL_TEXT` 裁决最终正文。
 - 建立订阅时从最近 Item 恢复仍处于等待状态的审批，断线不会永久丢失服务端请求。
 - 关闭连接时终止写线程、清空审批关联并释放所有订阅。
 
 ## 7. Codex 对齐与 Infinity 适配
 
-- `Thread/Turn/Item`、初始化握手、stdio JSONL、Steer、Interrupt 和服务端审批请求对应
-  Codex App Server 的公开协议语义。
+- `model/list`、`Thread/Turn/Item`、初始化握手、stdio JSONL、Steer、Interrupt、
+  `item/agentMessage/delta` 和服务端审批请求对应 Codex App Server 的公开协议语义。
 - MySQL Item 游标、Outbox 唤醒和 `AppServerBackend` 是 Infinity 的跨进程工程适配，
   不描述为 Codex 原生实现。
 
@@ -107,4 +114,5 @@ App Server 不再创建第二套任务调度器。
 ./mvnw -pl app-server -am test
 ```
 
-测试重点包括初始化前拒绝请求、输入上限、订阅回放、慢客户端背压和连接关闭后的资源释放。
+测试重点包括初始化前拒绝请求、协议版本 2、脱敏模型目录、中文 JSONL 往返、输出与内容索引、
+输入上限、订阅回放、慢客户端背压和连接关闭后的资源释放。

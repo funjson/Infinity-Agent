@@ -3,6 +3,8 @@ import type {
   AppServerNotification,
   AppServerRequest,
   ConnectionStatus,
+  DiagnosticContextUpdate,
+  DiagnosticSnapshot,
   InfinityDesktopApi
 } from "../shared/protocol.js";
 
@@ -13,6 +15,14 @@ const api: InfinityDesktopApi = {
   start: () => ipcRenderer.invoke("app-server:start") as Promise<void>,
   stop: () => ipcRenderer.invoke("app-server:stop") as Promise<void>,
   status: () => ipcRenderer.invoke("app-server:status") as Promise<ConnectionStatus>,
+  diagnostics: () =>
+    ipcRenderer.invoke("app-server:diagnostics") as Promise<DiagnosticSnapshot>,
+  reportDiagnosticContext: (update: DiagnosticContextUpdate) =>
+    ipcRenderer.invoke("app-server:diagnostic-context", update) as Promise<void>,
+  copyDiagnosticSummary: () =>
+    ipcRenderer.invoke("app-server:copy-diagnostics") as Promise<void>,
+  openLogDirectory: () =>
+    ipcRenderer.invoke("app-server:open-log-directory") as Promise<void>,
   request: <T,>(method: string, params: unknown) =>
     ipcRenderer.invoke("app-server:request", method, params) as Promise<T>,
   respond: (

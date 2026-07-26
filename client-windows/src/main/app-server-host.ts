@@ -4,10 +4,18 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { app } from "electron";
 import type {
+  AgentItemView,
   AppServerNotification,
   AppServerRequest,
-  ConnectionStatus
+  ConnectionStatus,
+  DiagnosticContextUpdate,
+  DiagnosticSnapshot
 } from "../shared/protocol.js";
+import {
+  DesktopLogStore,
+  safeJavaDiagnosticLine,
+  sanitize
+} from "./desktop-log-store.js";
 
 const MAXIMUM_LINE_CHARACTERS = 1_048_576;
 const MAXIMUM_PENDING_REQUESTS = 256;
@@ -23,6 +31,7 @@ const MAXIMUM_DIAGNOSTIC_CHARACTERS = 65_536;
  */
 const ALLOWED_METHODS = new Set([
   "thread/start",
+  "model/list",
   "thread/read",
   "thread/list",
   "thread/subscribe",
@@ -42,12 +51,25 @@ export class AppServerHost {
   private stopPromise?: Promise<void>;
   private requestSequence = 0;
   private stdoutBuffer = "";
+  private stderrBuffer = "";
   private stdoutDecoder = new StringDecoder("utf8");
   private stderrDecoder = new StringDecoder("utf8");
   private readonly pending = new Map<string, PendingRequest>();
   private readonly diagnostics: string[] = [];
   private diagnosticCharacters = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  private logStore?: DesktopLogStore;
+  private startedAt?: string;
+  private lastProtocolActivityAt?: string;
+  private serverVersion?: string;
+  private diagnosticContext: DiagnosticContextUpdate = {};
+  private turnId?: string;
+  private taskId?: string;
+  private stepId?: string;
+  private modelAttempt?: number;
+  private retryCount = 0;
+  private safeErrorKind?: string;
+  private latestItemSequence = 0;
 
   /** 由主进程安装的状态监听器。 */
   onStatus: (status: ConnectionStatus) => void = () => undefined;
@@ -81,6 +103,50 @@ export class AppServerHost {
     return this.statusValue;
   }
 
+  /** 返回不含 Prompt、正文、参数或凭证的有界诊断快照。 */
+  diagnosticsSnapshot(): DiagnosticSnapshot {
+    return {
+      clientVersion: app.getVersion(),
+      serverVersion: this.serverVersion,
+      connectionStatus: this.statusValue,
+      startedAt: this.startedAt,
+      lastProtocolActivityAt: this.lastProtocolActivityAt,
+      ...this.diagnosticContext,
+      turnId: this.turnId,
+      taskId: this.taskId,
+      stepId: this.stepId,
+      modelAttempt: this.modelAttempt,
+      retryCount: this.retryCount,
+      safeErrorKind: this.safeErrorKind,
+      pendingRequests: this.pending.size,
+      latestItemSequence: this.latestItemSequence,
+      recentLogs: [...this.diagnostics]
+    };
+  }
+
+  /** 接收 Renderer 当前选择的安全标识，不接受文件路径或业务正文。 */
+  reportDiagnosticContext(update: DiagnosticContextUpdate): void {
+    this.diagnosticContext = {
+      providerId: safeIdentifier(update.providerId),
+      modelId: safeIdentifier(update.modelId),
+      workspaceId: safeIdentifier(update.workspaceId),
+      threadId: safeIdentifier(update.threadId)
+    };
+  }
+
+  /** 返回主进程固定的日志目录；Renderer 无法覆盖该路径。 */
+  logDirectory(): string {
+    return resolveLogDirectory();
+  }
+
+  /** 确保固定日志目录存在。 */
+  async ensureLogDirectory(): Promise<void> {
+    if (!this.logStore) {
+      this.logStore = new DesktopLogStore(resolveLogDirectory());
+    }
+    await this.logStore.initialize();
+  }
+
   /** 向白名单方法发送有超时和容量上限的 JSON-RPC 请求。 */
   async request<T>(method: string, params: unknown): Promise<T> {
     if (!ALLOWED_METHODS.has(method)) {
@@ -108,8 +174,16 @@ export class AppServerHost {
   /** 启动真实子进程。 */
   private async startInternal(): Promise<void> {
     this.setStatus("starting");
+    this.startedAt = new Date().toISOString();
+    this.retryCount = 0;
+    this.safeErrorKind = undefined;
+    this.latestItemSequence = 0;
+    this.logStore = new DesktopLogStore(resolveLogDirectory());
+    await this.logStore.initialize();
+    await this.recordDiagnostic("INFO", "infinity.desktop.app_server.starting");
     // 每次启动都建立全新的解码器和写入链，旧进程失败不能污染后续显式重启。
     this.stdoutBuffer = "";
+    this.stderrBuffer = "";
     this.stdoutDecoder = new StringDecoder("utf8");
     this.stderrDecoder = new StringDecoder("utf8");
     this.writeChain = Promise.resolve();
@@ -135,7 +209,7 @@ export class AppServerHost {
 
     const child = spawn(javaCommand, javaArguments, {
       cwd: path.dirname(jarPath),
-      env: buildBackendEnvironment(),
+      env: buildBackendEnvironment(this.logStore.logDirectory()),
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"]
@@ -145,16 +219,30 @@ export class AppServerHost {
 
     await waitForSpawn(child);
     try {
-      await this.requestInternal("initialize", {
+      const initialized = await this.requestInternal<{
+        serverVersion: string;
+        protocolVersion: number;
+      }>("initialize", {
         clientInfo: {
           name: "infinity-agent-windows",
           version: app.getVersion()
         },
-        protocolVersion: 1
+        protocolVersion: 2
       });
+      this.serverVersion = initialized.serverVersion;
       await this.enqueueWrite({ method: "initialized", params: {} });
       this.setStatus("ready");
+      await this.recordDiagnostic(
+        "INFO",
+        "infinity.desktop.app_server.ready",
+        `protocolVersion=${initialized.protocolVersion}`
+      );
     } catch (failure) {
+      await this.recordDiagnostic(
+        "ERROR",
+        "infinity.desktop.app_server.start_failed",
+        `errorType=${errorType(failure)}`
+      );
       await this.stop();
       this.setStatus("failed");
       throw failure;
@@ -166,6 +254,11 @@ export class AppServerHost {
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
     child.stderr.on("data", (chunk: Buffer) => this.consumeStderr(chunk));
     child.on("error", () => {
+      void this.recordDiagnostic(
+        "ERROR",
+        "infinity.desktop.app_server.process_error",
+        "errorType=ChildProcessError"
+      );
       this.setStatus("failed");
       this.rejectPending(new Error("App Server 子进程启动失败"));
     });
@@ -173,10 +266,16 @@ export class AppServerHost {
       const expected = this.statusValue === "stopping";
       this.child = undefined;
       this.stdoutBuffer = "";
+      this.stderrBuffer = "";
       this.stdoutDecoder.end();
       this.stderrDecoder.end();
       this.rejectPending(new Error("App Server 已退出"));
       this.setStatus(expected || code === 0 ? "stopped" : "failed");
+      void this.recordDiagnostic(
+        expected || code === 0 ? "INFO" : "ERROR",
+        "infinity.desktop.app_server.exited",
+        `exitCode=${code ?? "unknown"} expected=${expected}`
+      );
     });
   }
 
@@ -205,6 +304,7 @@ export class AppServerHost {
 
   /** 解析一条 App Server 消息并分派响应、通知或服务端请求。 */
   private handleMessageLine(line: string): void {
+    this.lastProtocolActivityAt = new Date().toISOString();
     let message: Record<string, unknown>;
     try {
       message = JSON.parse(line) as Record<string, unknown>;
@@ -221,7 +321,9 @@ export class AppServerHost {
       return;
     }
     if (method) {
-      this.onNotification({ method, params: message.params });
+      const notification = { method, params: message.params };
+      this.observeNotification(notification);
+      this.onNotification(notification);
       return;
     }
     if (!id) {
@@ -241,21 +343,24 @@ export class AppServerHost {
     }
   }
 
-  /** 保存有界 stderr 尾部，仅用于不含正文的本地诊断。 */
+  /** 按完整行保存 Java 自身的结构化安全日志，忽略第三方任意 stderr 正文。 */
   private consumeStderr(chunk: Buffer): void {
-    const text = this.stderrDecoder.write(chunk);
-    for (const line of text.split(/\r?\n/u)) {
-      const normalized = line.slice(0, 2_048);
-      if (!normalized) {
-        continue;
+    this.stderrBuffer += this.stderrDecoder.write(chunk);
+    if (this.stderrBuffer.length > MAXIMUM_LINE_CHARACTERS
+      && !this.stderrBuffer.includes("\n")) {
+      // 没有换行的异常输出不进入内存诊断，避免第三方进程无限增长缓冲区。
+      this.stderrBuffer = "";
+      return;
+    }
+    let newline = this.stderrBuffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = this.stderrBuffer.slice(0, newline).replace(/\r$/, "");
+      this.stderrBuffer = this.stderrBuffer.slice(newline + 1);
+      const normalized = safeJavaDiagnosticLine(line);
+      if (normalized) {
+        this.appendDiagnosticLine(normalized);
       }
-      this.diagnostics.push(normalized);
-      this.diagnosticCharacters += normalized.length;
-      while (this.diagnostics.length > MAXIMUM_DIAGNOSTIC_LINES
-        || this.diagnosticCharacters > MAXIMUM_DIAGNOSTIC_CHARACTERS) {
-        const removed = this.diagnostics.shift();
-        this.diagnosticCharacters -= removed?.length ?? 0;
-      }
+      newline = this.stderrBuffer.indexOf("\n");
     }
   }
 
@@ -268,6 +373,11 @@ export class AppServerHost {
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(id);
+        void this.recordDiagnostic(
+          "WARN",
+          "infinity.desktop.app_server.request_timeout",
+          `method=${sanitize(method)}`
+        );
         reject(new Error(`请求 ${method} 超时`));
       }, REQUEST_TIMEOUT_MILLIS);
       timeout.unref();
@@ -304,11 +414,13 @@ export class AppServerHost {
       throw new Error("客户端请求超过允许大小");
     }
     if (child.stdin.write(line, "utf8")) {
+      this.lastProtocolActivityAt = new Date().toISOString();
       return;
     }
     await new Promise<void>((resolve, reject) => {
       const onDrain = (): void => {
         cleanup();
+        this.lastProtocolActivityAt = new Date().toISOString();
         resolve();
       };
       const onError = (): void => {
@@ -326,6 +438,11 @@ export class AppServerHost {
 
   /** 协议损坏时终止连接，避免继续解释不可信字节。 */
   private failProtocol(message: string): void {
+    void this.recordDiagnostic(
+      "ERROR",
+      "infinity.desktop.app_server.protocol_failed",
+      `reason=${sanitize(message)}`
+    );
     this.rejectPending(new Error(message));
     void this.stop();
   }
@@ -360,6 +477,7 @@ export class AppServerHost {
       return;
     }
     this.setStatus("stopping");
+    await this.recordDiagnostic("INFO", "infinity.desktop.app_server.stopping");
     try {
       await this.enqueueWrite({ method: "shutdown", params: {} });
     } catch {
@@ -381,6 +499,67 @@ export class AppServerHost {
       }
     }
     this.rejectPending(new Error("App Server 已停止"));
+    await this.recordDiagnostic("INFO", "infinity.desktop.app_server.stopped");
+    await this.logStore?.flush();
+  }
+
+  /** 从协议通知中更新关联标识、重试计数和安全错误分类。 */
+  private observeNotification(notification: AppServerNotification): void {
+    if (notification.method === "item/agentMessage/delta") {
+      const delta = notification.params as {
+        turnId?: unknown;
+        taskId?: unknown;
+        stepId?: unknown;
+        modelAttempt?: unknown;
+      };
+      this.turnId = safeIdentifier(delta.turnId);
+      this.taskId = safeIdentifier(delta.taskId);
+      this.stepId = safeIdentifier(delta.stepId);
+      this.modelAttempt = typeof delta.modelAttempt === "number"
+        ? delta.modelAttempt
+        : this.modelAttempt;
+      return;
+    }
+    if (notification.method !== "item/completed") {
+      return;
+    }
+    const item = notification.params as AgentItemView;
+    this.latestItemSequence = Math.max(this.latestItemSequence, item.sequence ?? 0);
+    this.turnId = safeIdentifier(item.turnId);
+    this.taskId = safeIdentifier(item.taskId);
+    this.stepId = safeIdentifier(item.stepId);
+    if (item.type === "MODEL_RETRY") {
+      this.retryCount += 1;
+      this.safeErrorKind = safePayloadClassification(item.payload);
+    } else if (item.type === "ERROR") {
+      this.safeErrorKind = safePayloadClassification(item.payload) ?? "RUNTIME_ERROR";
+    } else if (item.type === "MODEL_TEXT" || item.type === "TURN_COMPLETED") {
+      this.safeErrorKind = undefined;
+    }
+  }
+
+  /** 同时写入有界内存尾部和 Electron 持久化日志。 */
+  private async recordDiagnostic(
+    level: "INFO" | "WARN" | "ERROR",
+    event: string,
+    detail = ""
+  ): Promise<void> {
+    const line = `${new Date().toISOString()} level=${level} event=${sanitize(event)}`
+      + (detail ? ` detail=${sanitize(detail)}` : "");
+    this.appendDiagnosticLine(line);
+    await this.logStore?.append(level, event, detail);
+  }
+
+  /** 将一条安全日志加入最近 200 行有界缓冲。 */
+  private appendDiagnosticLine(line: string): void {
+    const normalized = line.slice(0, 2_048);
+    this.diagnostics.push(normalized);
+    this.diagnosticCharacters += normalized.length;
+    while (this.diagnostics.length > MAXIMUM_DIAGNOSTIC_LINES
+      || this.diagnosticCharacters > MAXIMUM_DIAGNOSTIC_CHARACTERS) {
+      const removed = this.diagnostics.shift();
+      this.diagnosticCharacters -= removed?.length ?? 0;
+    }
   }
 
   /** 更新状态并通知 BrowserWindow。 */
@@ -492,7 +671,7 @@ function resolveJavaCommand(): string {
 /**
  * 只向后端传递运行所需系统变量和 Infinity/模型配置，避免无关凭证扩散到子进程。
  */
-function buildBackendEnvironment(): NodeJS.ProcessEnv {
+function buildBackendEnvironment(logDirectory: string): NodeJS.ProcessEnv {
   const allowedExact = new Set([
     "PATH",
     "Path",
@@ -528,7 +707,47 @@ function buildBackendEnvironment(): NodeJS.ProcessEnv {
       result[key] = value;
     }
   }
+  // Java 与 Electron 使用同一主进程确定的目录；Renderer 不能传入任意宿主路径。
+  result.INFINITY_APP_LOG_DIR = logDirectory;
   return result;
+}
+
+/** 返回当前客户端实例固定的日志目录。 */
+function resolveLogDirectory(): string {
+  return path.join(app.getPath("userData"), "logs");
+}
+
+/** 只接受短标识进入诊断快照，其他类型按缺失处理。 */
+function safeIdentifier(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0
+    ? value.slice(0, 256)
+    : undefined;
+}
+
+/** 从已脱敏 Item 载荷中提取稳定错误分类，不保留正文。 */
+function safePayloadClassification(payload: unknown): string | undefined {
+  if (typeof payload !== "string" || payload.length > 65_536) {
+    return undefined;
+  }
+  try {
+    const value = JSON.parse(payload) as Record<string, unknown>;
+    for (const key of ["errorKind", "kind", "classification", "failureKind"]) {
+      const candidate = value[key];
+      if (typeof candidate === "string" && /^[A-Z0-9_]+$/u.test(candidate)) {
+        return candidate.slice(0, 128);
+      }
+    }
+  } catch {
+    // Item 载荷损坏不能影响协议；诊断只放弃错误分类，不保存原始内容。
+  }
+  return undefined;
+}
+
+/** 返回不会泄露异常消息的类型名。 */
+function errorType(failure: unknown): string {
+  return failure instanceof Error
+    ? failure.constructor.name.slice(0, 128)
+    : "UnknownError";
 }
 
 /** 从未知 JSON-RPC 错误中提取有界客户端消息。 */

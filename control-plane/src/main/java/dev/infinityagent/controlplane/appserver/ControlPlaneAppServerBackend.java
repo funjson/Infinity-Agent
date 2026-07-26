@@ -3,6 +3,8 @@ package dev.infinityagent.controlplane.appserver;
 import dev.infinityagent.appserver.protocol.AgentItemView;
 import dev.infinityagent.appserver.protocol.ApprovalDecisionParams;
 import dev.infinityagent.appserver.protocol.ApprovalView;
+import dev.infinityagent.appserver.protocol.ModelCapabilitiesView;
+import dev.infinityagent.appserver.protocol.ModelView;
 import dev.infinityagent.appserver.protocol.PermissionView;
 import dev.infinityagent.appserver.protocol.SubmissionView;
 import dev.infinityagent.appserver.protocol.ThreadStartParams;
@@ -21,6 +23,8 @@ import dev.infinityagent.domain.turn.AgentTurn;
 import dev.infinityagent.policy.approval.ApprovalOutcome;
 import dev.infinityagent.policy.approval.ApprovalRequest;
 import dev.infinityagent.policy.approval.ApprovalScope;
+import dev.infinityagent.model.info.ModelInfo;
+import dev.infinityagent.model.info.ModelInfoCatalog;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 
 import java.util.List;
@@ -38,17 +42,36 @@ import java.util.UUID;
 public final class ControlPlaneAppServerBackend implements AppServerBackend {
     private final AgentFacade facade;
     private final ApprovalApplicationService approvalService;
+    private final ModelInfoCatalog modelInfoCatalog;
 
     /** 创建控制面协议适配器。 */
     public ControlPlaneAppServerBackend(
             AgentFacade facade,
-            ApprovalApplicationService approvalService
+            ApprovalApplicationService approvalService,
+            ModelInfoCatalog modelInfoCatalog
     ) {
         this.facade = Objects.requireNonNull(facade, "facade 不能为空");
         this.approvalService = Objects.requireNonNull(
                 approvalService,
                 "approvalService 不能为空"
         );
+        this.modelInfoCatalog = Objects.requireNonNull(
+                modelInfoCatalog,
+                "modelInfoCatalog 不能为空"
+        );
+    }
+
+    /**
+     * 返回当前节点已经启用的脱敏模型目录。
+     *
+     * <p>这里只投影客户端选择所需的协议和能力开关，明确排除基础指令、端点、
+     * API Key 与路由指纹。</p>
+     */
+    @Override
+    public List<ModelView> listModels() {
+        return modelInfoCatalog.list().stream()
+                .map(ControlPlaneAppServerBackend::modelView)
+                .toList();
     }
 
     /** 创建 Thread 并返回客户端投影。 */
@@ -162,6 +185,21 @@ public final class ControlPlaneAppServerBackend implements AppServerBackend {
                 thread.workspaceRef().workingDirectory(),
                 thread.status().name(),
                 thread.version()
+        );
+    }
+
+    /** 把内部模型信息转换为不含敏感配置的客户端目录项。 */
+    private static ModelView modelView(ModelInfo info) {
+        return new ModelView(
+                info.modelRef().providerId(),
+                info.modelRef().modelId(),
+                info.protocol().name(),
+                new ModelCapabilitiesView(
+                        info.capabilities().functionTools(),
+                        info.capabilities().parallelToolCalls(),
+                        info.capabilities().strictToolSchema(),
+                        info.capabilities().reasoningStateReplay()
+                )
         );
     }
 

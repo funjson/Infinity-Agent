@@ -19,6 +19,7 @@ body {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
 }
@@ -47,6 +48,10 @@ button:disabled {
     #101113;
 }
 
+.shell.diagnostics-open {
+  grid-template-columns: 310px minmax(0, 1fr) 390px;
+}
+
 .sidebar {
   display: flex;
   min-height: 0;
@@ -60,6 +65,12 @@ button:disabled {
   gap: 12px;
   align-items: center;
   padding: 22px 20px 16px;
+}
+
+.brand .icon-button {
+  margin-left: auto;
+  padding: 7px 9px;
+  font-size: 11px;
 }
 
 .brand-mark {
@@ -110,6 +121,7 @@ label {
 }
 
 input,
+select,
 textarea {
   width: 100%;
   color: #f2f4f5;
@@ -123,6 +135,10 @@ input {
   padding: 8px 9px;
 }
 
+select {
+  padding: 8px 9px;
+}
+
 textarea {
   padding: 13px;
   resize: none;
@@ -130,9 +146,16 @@ textarea {
 }
 
 input:focus,
+select:focus,
 textarea:focus {
   border-color: #7e8f4d;
   box-shadow: 0 0 0 2px rgba(216, 255, 101, 0.08);
+}
+
+.field-warning {
+  margin: 0;
+  color: #ffaaa4;
+  font-size: 12px;
 }
 
 .field-row {
@@ -276,6 +299,22 @@ textarea:focus {
   text-transform: uppercase;
 }
 
+.turn-state {
+  margin-left: 9px;
+  padding: 2px 6px;
+  color: #b7c28e;
+  background: #242a20;
+  border-radius: 999px;
+  text-transform: none;
+}
+
+.turn-state.failed,
+.turn-state.aborted,
+.turn-state.cancelled {
+  color: #ffaaa4;
+  background: #352323;
+}
+
 .message-body {
   color: #e6e9eb;
   line-height: 1.68;
@@ -404,4 +443,91 @@ textarea:focus {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.diagnostic-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid #2b2e32;
+  background: #141619;
+}
+
+.diagnostic-panel > header {
+  display: flex;
+  min-height: 76px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid #282b30;
+}
+
+.diagnostic-panel header strong,
+.diagnostic-panel header small {
+  display: block;
+}
+
+.diagnostic-panel header small {
+  margin-top: 4px;
+  color: #7e8790;
+  font-size: 11px;
+}
+
+.diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 12px 14px;
+  border-bottom: 1px solid #282b30;
+}
+
+.diagnostic-actions button {
+  padding: 7px 9px;
+  font-size: 11px;
+}
+
+.diagnostic-grid {
+  max-height: 44%;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 14px;
+}
+
+.diagnostic-grid > div {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid #24272b;
+  font-size: 11px;
+}
+
+.diagnostic-grid dt {
+  color: #7e8790;
+}
+
+.diagnostic-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: #cbd0d5;
+}
+
+.diagnostic-logs {
+  height: calc(56% - 140px);
+  min-height: 180px;
+  overflow: auto;
+  margin: 0 14px 14px;
+  padding: 10px;
+  color: #9da5ad;
+  background: #0e1012;
+  border: 1px solid #292d32;
+  border-radius: 8px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.diagnostic-logs p {
+  color: #69727a;
 }

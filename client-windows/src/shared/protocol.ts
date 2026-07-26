@@ -108,7 +108,71 @@ export interface ModelDeltaView {
   stepId: string;
   modelAttempt: number;
   sequence: number;
+  outputIndex: number;
+  contentIndex: number;
   delta: string;
+}
+
+/**
+ * 客户端安全的模型能力摘要。
+ */
+export interface ModelCapabilitiesView {
+  functionTools: boolean;
+  parallelToolCalls: boolean;
+  strictToolSchema: boolean;
+  reasoningStateReplay: boolean;
+}
+
+/**
+ * 服务端已经启用并登记的模型。
+ */
+export interface ModelView {
+  providerId: string;
+  modelId: string;
+  protocol: string;
+  capabilities: ModelCapabilitiesView;
+}
+
+/**
+ * Codex 风格模型目录响应。
+ */
+export interface ModelListResult {
+  data: ModelView[];
+  nextCursor: string | null;
+}
+
+/**
+ * Renderer 可以向主进程报告的安全上下文。
+ */
+export interface DiagnosticContextUpdate {
+  providerId?: string;
+  modelId?: string;
+  workspaceId?: string;
+  threadId?: string;
+}
+
+/**
+ * 客户端诊断面板使用的有界安全快照。
+ */
+export interface DiagnosticSnapshot {
+  clientVersion: string;
+  serverVersion?: string;
+  connectionStatus: ConnectionStatus;
+  startedAt?: string;
+  lastProtocolActivityAt?: string;
+  providerId?: string;
+  modelId?: string;
+  workspaceId?: string;
+  threadId?: string;
+  turnId?: string;
+  taskId?: string;
+  stepId?: string;
+  modelAttempt?: number;
+  retryCount: number;
+  safeErrorKind?: string;
+  pendingRequests: number;
+  latestItemSequence: number;
+  recentLogs: string[];
 }
 
 /**
@@ -155,6 +219,10 @@ export interface InfinityDesktopApi {
   start(): Promise<void>;
   stop(): Promise<void>;
   status(): Promise<ConnectionStatus>;
+  diagnostics(): Promise<DiagnosticSnapshot>;
+  reportDiagnosticContext(update: DiagnosticContextUpdate): Promise<void>;
+  copyDiagnosticSummary(): Promise<void>;
+  openLogDirectory(): Promise<void>;
   request<T>(method: string, params: unknown): Promise<T>;
   respond(id: string, result?: unknown, error?: { code: number; message: string }): Promise<void>;
   onStatus(listener: (status: ConnectionStatus) => void): () => void;

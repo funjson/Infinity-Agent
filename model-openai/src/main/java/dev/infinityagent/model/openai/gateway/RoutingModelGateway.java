@@ -11,7 +11,9 @@ import dev.infinityagent.model.output.ModelStep;
 import dev.infinityagent.model.request.ModelRequest;
 import dev.infinityagent.model.stream.ModelResponseStream;
 
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -153,6 +155,20 @@ public final class RoutingModelGateway implements ModelGateway, ModelProviderCat
             );
         }
         return modelInfo;
+    }
+
+    /**
+     * 返回当前路由节点已启用、已登记的稳定模型目录。
+     *
+     * @return 按 providerId/modelId 排序的不可变目录
+     */
+    @Override
+    public List<ModelInfo> list() {
+        return modelInfos.values().stream()
+                .sorted(Comparator
+                        .comparing((ModelInfo info) -> info.modelRef().providerId())
+                        .thenComparing(info -> info.modelRef().modelId()))
+                .toList();
     }
 
     /**

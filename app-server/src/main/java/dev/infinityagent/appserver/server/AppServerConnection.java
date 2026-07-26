@@ -6,6 +6,7 @@ import dev.infinityagent.appserver.protocol.ApprovalView;
 import dev.infinityagent.appserver.protocol.InitializeParams;
 import dev.infinityagent.appserver.protocol.InitializeResult;
 import dev.infinityagent.appserver.protocol.ModelDeltaView;
+import dev.infinityagent.appserver.protocol.ModelListResult;
 import dev.infinityagent.appserver.protocol.ThreadListParams;
 import dev.infinityagent.appserver.protocol.ThreadReadParams;
 import dev.infinityagent.appserver.protocol.ThreadReadResult;
@@ -121,6 +122,7 @@ public final class AppServerConnection implements ModelStreamObserver, AutoClose
             requireMethodAllowed(method);
             Object result = switch (method) {
                 case "initialize" -> initialize(decode(params, InitializeParams.class));
+                case "model/list" -> new ModelListResult(backend.listModels(), null);
                 case "thread/start" -> backend.startThread(
                         decode(params, ThreadStartParams.class)
                 );
@@ -166,7 +168,7 @@ public final class AppServerConnection implements ModelStreamObserver, AutoClose
             LOGGER.info(
                     "infinity.agent.app_server.initialized",
                     AgentLogContext.empty(),
-                    "protocolVersion=1"
+                    "protocolVersion=2"
             );
             return;
         }
@@ -187,11 +189,12 @@ public final class AppServerConnection implements ModelStreamObserver, AutoClose
         }
         return new InitializeResult(
                 serverVersion,
-                1,
+                2,
                 platformFamily(),
                 List.of(
                         "thread",
                         "turn",
+                        "modelCatalog",
                         "steer",
                         "interrupt",
                         "itemNotifications",
@@ -409,10 +412,12 @@ public final class AppServerConnection implements ModelStreamObserver, AutoClose
                 textDelta.context().stepId(),
                 textDelta.context().modelAttempt(),
                 textDelta.sequence(),
+                textDelta.outputIndex(),
+                textDelta.contentIndex(),
                 textDelta.delta()
         );
         // delta 不是恢复事实；慢客户端丢失 delta 后仍会收到最终 MODEL_TEXT Item。
-        sendNotification("agentMessage/delta", view, false);
+        sendNotification("item/agentMessage/delta", view, false);
     }
 
     /** 检查请求是否符合初始化状态机。 */

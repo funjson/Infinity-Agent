@@ -3,6 +3,7 @@ package dev.infinityagent.controlplane.appserver;
 import dev.infinityagent.appserver.spi.AppServerBackend;
 import dev.infinityagent.controlplane.application.AgentFacade;
 import dev.infinityagent.controlplane.approval.ApprovalApplicationService;
+import dev.infinityagent.model.info.ModelInfoCatalog;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -19,9 +20,10 @@ public class AppServerConfiguration {
     @Bean
     AppServerBackend appServerBackend(
             AgentFacade facade,
-            ApprovalApplicationService approvalService
+            ApprovalApplicationService approvalService,
+            ModelInfoCatalog modelInfoCatalog
     ) {
-        return new ControlPlaneAppServerBackend(facade, approvalService);
+        return new ControlPlaneAppServerBackend(facade, approvalService, modelInfoCatalog);
     }
 
     /** 创建无缓存事件桥；HTTP 模式下没有连接时保持空操作。 */

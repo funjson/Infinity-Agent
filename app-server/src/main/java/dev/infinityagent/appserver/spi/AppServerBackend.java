@@ -3,6 +3,7 @@ package dev.infinityagent.appserver.spi;
 import dev.infinityagent.appserver.protocol.AgentItemView;
 import dev.infinityagent.appserver.protocol.ApprovalDecisionParams;
 import dev.infinityagent.appserver.protocol.ApprovalView;
+import dev.infinityagent.appserver.protocol.ModelView;
 import dev.infinityagent.appserver.protocol.SubmissionView;
 import dev.infinityagent.appserver.protocol.ThreadStartParams;
 import dev.infinityagent.appserver.protocol.ThreadView;
@@ -21,6 +22,9 @@ import java.util.UUID;
  * <p>协议模块只依赖该端口，不直接访问 Runtime Store。实现必须保留租户校验、状态围栏和审批事务。</p>
  */
 public interface AppServerBackend {
+    /** 返回当前节点已经启用的脱敏模型目录。 */
+    List<ModelView> listModels();
+
     /** 创建并持久化一个 Thread。 */
     ThreadView startThread(ThreadStartParams params);
 

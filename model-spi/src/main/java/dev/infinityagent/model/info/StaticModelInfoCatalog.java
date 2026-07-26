@@ -4,7 +4,9 @@ import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.model.exception.ModelErrorKind;
 import dev.infinityagent.model.exception.ModelException;
 
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -56,5 +58,19 @@ public final class StaticModelInfoCatalog implements ModelInfoCatalog {
             );
         }
         return modelInfo;
+    }
+
+    /**
+     * 返回稳定排序的模型目录快照。
+     *
+     * @return 不可变模型信息列表
+     */
+    @Override
+    public List<ModelInfo> list() {
+        return entries.values().stream()
+                .sorted(Comparator
+                        .comparing((ModelInfo info) -> info.modelRef().providerId())
+                        .thenComparing(info -> info.modelRef().modelId()))
+                .toList();
     }
 }

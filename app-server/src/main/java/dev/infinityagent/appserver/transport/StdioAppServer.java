@@ -11,6 +11,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.Reader;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,22 +35,44 @@ public final class StdioAppServer implements AutoCloseable {
 
     /** 使用当前进程 UTF-8 标准流创建服务器。 */
     public StdioAppServer(AppServerConnectionFactory connectionFactory) {
-        Objects.requireNonNull(connectionFactory, "connectionFactory 不能为空");
-        this.input = new BoundedLineReader(
+        this(
                 // 直接绑定进程标准文件描述符，避免把协议传输误写成业务标准输出日志。
-                new BufferedReader(
-                        new InputStreamReader(new FileInputStream(FileDescriptor.in),
-                                StandardCharsets.UTF_8),
-                        8_192
+                new InputStreamReader(
+                        new FileInputStream(FileDescriptor.in),
+                        StandardCharsets.UTF_8
                 ),
-                MAXIMUM_INPUT_CHARACTERS
+                new OutputStreamWriter(
+                        new FileOutputStream(FileDescriptor.out),
+                        StandardCharsets.UTF_8
+                ),
+                connectionFactory
         );
-        JsonLineWriter output = new JsonLineWriter(
-                new OutputStreamWriter(new FileOutputStream(FileDescriptor.out),
-                        StandardCharsets.UTF_8),
-                OUTPUT_QUEUE_CAPACITY
-        );
-        this.connection = connectionFactory.create(output);
+    }
+
+    /**
+     * 在宿主显式提供的字符流上创建 App Server。
+     *
+     * <p>该入口保留与真实 stdio 完全相同的有界读取和单写线程语义，供嵌入式宿主以及
+     * 不依赖进程全局标准流的协议集成测试使用。</p>
+     *
+     * @param input UTF-8 解码后的协议输入
+     * @param output UTF-8 编码前的协议输出
+     * @param connectionFactory 连接工厂
+     */
+    public StdioAppServer(
+            Reader input,
+            Writer output,
+            AppServerConnectionFactory connectionFactory
+    ) {
+        Objects.requireNonNull(input, "input 不能为空");
+        Objects.requireNonNull(output, "output 不能为空");
+        Objects.requireNonNull(connectionFactory, "connectionFactory 不能为空");
+        BufferedReader bufferedInput = input instanceof BufferedReader bufferedReader
+                ? bufferedReader
+                : new BufferedReader(input, 8_192);
+        this.input = new BoundedLineReader(bufferedInput, MAXIMUM_INPUT_CHARACTERS);
+        JsonLineWriter jsonOutput = new JsonLineWriter(output, OUTPUT_QUEUE_CAPACITY);
+        this.connection = connectionFactory.create(jsonOutput);
     }
 
     /** 阻塞处理输入行，直到客户端关闭管道或请求 shutdown。 */

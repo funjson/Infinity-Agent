@@ -162,7 +162,7 @@ Runtime 本地工具并发栅栏
 | `ModelCapabilities` | 描述具体模型是否支持函数工具、协议级并行工具、严格 Schema 和推理状态回放。 |
 | `ModelInfo` | 绑定 `ModelRef`、模型协议、`ModelCapabilities` 和可信基础指令，并携带不含凭证的协议配置与 Provider 路由指纹。其安全摘要不展开指令正文。 |
 | `ModelInfoCatalog` | 在 Turn 创建和恢复时按精确 `ModelRef` 解析模型信息；未知模型直接拒绝。 |
-| `StaticModelInfoCatalog` | 测试或静态装配使用的不可变模型目录，不使用供应商级能力猜测。 |
+| `StaticModelInfoCatalog` | 测试或静态装配使用的不可变模型目录，`list()` 按 `providerId/modelId` 稳定排序，不使用供应商级能力猜测。 |
 | `ProviderStateMessage` | 表示 Transcript 重建后需要交给协议适配器回放的不透明供应商状态。 |
 | `ModelProviderStateOutput` | 表示单次模型响应中按原始顺序产生、需要持久化的供应商状态。 |
 
@@ -173,6 +173,11 @@ Runtime 本地工具并发栅栏
 `ModelRequest` 把基础指令与普通消息显式分层，并校验正文必须与冻结的 `ModelInfo` 完全一致。
 `ModelRequestSecurityTest` 验证 `ModelInfo` 与 `ModelRequest` 的 `toString()` 不包含基础指令、消息正文
 或工具说明，避免 record 默认摘要绕过结构化日志约束。
+
+`ModelInfoCatalog.list()` 只返回 Runtime 内部完整模型信息，不能直接作为客户端协议。App Server
+必须重新投影为脱敏目录，排除基础指令、端点、API Key、协议指纹和路由指纹。为保持现有 Runtime
+测试及最小嵌入实现的函数式解析入口，接口默认返回空目录；生产 `RoutingModelGateway` 与
+`StaticModelInfoCatalog` 必须覆盖目录枚举。
 
 供应商状态的核心流程：
 

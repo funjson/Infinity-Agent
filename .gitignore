@@ -17,3 +17,5 @@ client-windows/dist-electron/
 client-windows/dist-renderer/
 client-windows/*.tsbuildinfo
 client-windows/runtime/windows-x64/
+client-windows/test-results/
+client-windows/playwright-report/

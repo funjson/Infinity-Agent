@@ -78,6 +78,32 @@ class RoutingModelGatewayTest {
         );
     }
 
+    /** 只枚举已建立路由且已登记的模型，并使用稳定排序。 */
+    @Test
+    void 模型目录按供应商和模型稳定排序() {
+        ModelGateway gatewayDelegate = (request, cancellationSignal) -> new ModelStep(
+                List.of(),
+                ModelStopReason.FINAL,
+                ModelUsage.unknown()
+        );
+        ModelRef deepseek = new ModelRef("deepseek", "deepseek-chat");
+        ModelRef glmCode = new ModelRef("glm", "glm-5-code");
+        ModelRef glm = new ModelRef("glm", "glm-5");
+        RoutingModelGateway gateway = new RoutingModelGateway(
+                Map.of("glm", gatewayDelegate, "deepseek", gatewayDelegate),
+                Map.of(
+                        glmCode, modelInfo(glmCode),
+                        deepseek, modelInfo(deepseek),
+                        glm, modelInfo(glm)
+                )
+        );
+
+        assertEquals(
+                List.of(deepseek, glm, glmCode),
+                gateway.list().stream().map(ModelInfo::modelRef).toList()
+        );
+    }
+
     private static ModelRequest request(String providerId) {
         ModelRef modelRef = new ModelRef(providerId, "test-model");
         ModelProtocol protocol = "openai".equals(providerId)
@@ -102,6 +128,18 @@ class RoutingModelGatewayTest {
                 List.of(),
                 List.of(),
                 128
+        );
+    }
+
+    /** 构造目录枚举测试使用的模型信息。 */
+    private static ModelInfo modelInfo(ModelRef modelRef) {
+        return new ModelInfo(
+                modelRef,
+                ModelProtocol.OPENAI_CHAT_COMPLETIONS,
+                ModelCapabilities.compatibleDefault(),
+                "测试基础指令",
+                "default-v1",
+                "default-route-v1"
         );
     }
 }

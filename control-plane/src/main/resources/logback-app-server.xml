@@ -3,6 +3,8 @@
     <!-- stdout 是 JSONL 协议专用通道；任何日志写入 stdout 都会破坏客户端解析。 -->
     <property name="APP_SERVER_PATTERN"
               value="%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} level=%-5level service=infinity-app-server logger=%logger{36} traceId=%X{traceId:-} agentThreadId=%X{agentThreadId:-} turnId=%X{turnId:-} taskId=%X{taskId:-} stepId=%X{stepId:-} toolCallId=%X{toolCallId:-} %msg%n"/>
+    <property name="APP_LOG_DIR"
+              value="${INFINITY_APP_LOG_DIR:-${java.io.tmpdir}/infinity-agent/logs}"/>
 
     <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
         <target>System.err</target>
@@ -12,7 +14,24 @@
         </encoder>
     </appender>
 
+    <!-- 文件日志用于用户主动诊断，不是 Thread、Turn 或恢复事实来源。 -->
+    <appender name="ROLLING_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${APP_LOG_DIR}/app-server.log</file>
+        <encoder>
+            <pattern>${APP_SERVER_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${APP_LOG_DIR}/app-server.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>8MB</maxFileSize>
+            <maxHistory>7</maxHistory>
+            <totalSizeCap>64MB</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+    </appender>
+
     <root level="INFO">
         <appender-ref ref="STDERR"/>
+        <appender-ref ref="ROLLING_FILE"/>
     </root>
 </configuration>
