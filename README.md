@@ -7,8 +7,8 @@ Infinity Agent 是一个使用 Java 21、Spring Boot 4 和 MySQL 构建的多模
 ## 当前版本
 
 ```text
-版本：0.5.0-SNAPSHOT
-当前工作分支：阶段 4.2 真实流式模型协议
+版本：0.8.0-SNAPSHOT
+当前工作分支：阶段 5—7 Runtime 成熟化
 Java：21
 Spring Boot：4.1.0
 数据库：MySQL 8.4
@@ -32,14 +32,21 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 |---|---|---|
 | `infinity-common-logging` | 安全日志门面、MDC 和 Logback 上下文 | [模块说明](infinity-common-logging/README.md) |
 | `agent-domain` | Thread、Turn、Task、Step、Transcript、Tool Ledger | [模块说明](agent-domain/README.md) |
+| `agent-rollout` | canonical Rollout、Replay、Checkpoint 与历史回滚契约 | [模块说明](agent-rollout/README.md) |
+| `agent-goal` | Codex Goal Extension 与 update_plan 的纯 Java 领域实现 | [模块说明](agent-goal/README.md) |
 | `model-spi` | Provider 无关模型请求、消息、输出和异常 | [模块说明](model-spi/README.md) |
 | `tool-spi` | 工具定义、副作用、并行性、幂等性和结果 | [模块说明](tool-spi/README.md) |
+| `execution-spi` | 独立执行网关、沙箱配置、进程与补丁协议 | [模块说明](execution-spi/README.md) |
+| `policy-engine` | 参数级权限、Policy 决策与持久化 Approval 契约 | [模块说明](policy-engine/README.md) |
 | `agent-runtime` | Submission、Scheduler、Harness、Step、Tool 和 Recovery | [模块说明](agent-runtime/README.md) |
 | `model-fake` | 确定性和脚本化测试模型 | [模块说明](model-fake/README.md) |
 | `model-openai` | OpenAI Responses 与 Chat Completions 双协议适配 | [模块说明](model-openai/README.md) |
 | `workspace-core` | 安全工作区、AGENTS.md、文件/Git 只读能力和仓库上下文快照 | [模块说明](workspace-core/README.md) |
 | `tools-repository` | 六个受控代码仓库只读 Agent Tool | [模块说明](tools-repository/README.md) |
-| `store-mysql` | MySQL 状态、Lease、工具账本和输入队列 | [模块说明](store-mysql/README.md) |
+| `tools-execution` | `apply_patch`、结构化进程与精确 Turn Diff | [模块说明](tools-execution/README.md) |
+| `sandbox-docker` | Worker 内可信 Docker Sandbox 执行适配 | [模块说明](sandbox-docker/README.md) |
+| `worker` | 独立执行服务、工作区注册与 Worker 内部认证 | [模块说明](worker/README.md) |
+| `store-mysql` | MySQL 状态、Lease、Rollout、审批、Goal/Plan 和输入队列 | [模块说明](store-mysql/README.md) |
 | `control-plane` | Spring Boot 4 API、Bean 组装、启动恢复和 Logback | [模块说明](control-plane/README.md) |
 
 核心依赖方向：
@@ -48,19 +55,23 @@ V3 没有盲目增加 Agent 功能，而是把 V2 的验证型代码重构为后
 control-plane
   ├── agent-runtime
   ├── model-openai
-  ├── workspace-core / tools-repository
+  ├── agent-rollout / agent-goal
+  ├── workspace-core / tools-repository / tools-execution
+  ├── execution-spi / policy-engine
   └── store-mysql
 
-tools-repository
-  ├── tool-spi
-  ├── workspace-core
-  └── Jackson 3
+worker → sandbox-docker → execution-spi
+
+tools-repository / tools-execution
+  ├── tool-spi / execution-spi
+  └── workspace-core
 
 agent-runtime
   ├── infinity-common-logging
   ├── agent-domain
   ├── model-spi
-  └── tool-spi
+  ├── tool-spi
+  └── policy-engine
 ```
 
 `agent-domain`、`model-spi` 和 `tool-spi` 不依赖 Spring。`agent-runtime` 不依赖 MySQL Driver、Spring Boot 或具体模型厂商 SDK。
@@ -118,14 +129,61 @@ Chat 兼容协议、MySQL 事务和跨进程恢复语义一致，会先拉取到
 
 详细语义与差异见 [S4.2 Codex 流式语义映射](docs/S4-2-CODEX-STREAMING-MAPPING.md)。
 
+## 阶段五能力
+
+阶段五把写入和进程执行放到受控 Tool Harness 中：
+
+- `ToolAuthorizationRuntime` 在整个工具批次派发前完成 Policy 与 Approval；
+- `ASK` 会持久化审批请求并把 Task 移入 `WAITING_APPROVAL`，同批兄弟工具不会提前执行；
+- `apply_patch` 与 `exec_process` 只通过独立 Worker 的 `ExecutionGateway` 执行；
+- Worker 使用可信 Sandbox Profile 二次校验 Docker 镜像、网络、挂载和资源边界；
+- Tool Ledger 的 `PLANNED/RUNNING/UNKNOWN` 与 task attempt 阻止恢复时盲目重放副作用；
+- `TurnDiffTracker` 只展示可由精确 Patch Delta 证明的变化，非精确写入返回 `INVALIDATED`。
+
+独立 HTTP Worker 与 MySQL Approval 是 **Infinity 工程适配**。详细映射见
+[阶段五 Codex Execution Harness 映射](docs/S5-CODEX-EXECUTION-HARNESS-MAPPING.md)。
+
+## 阶段六能力
+
+阶段六把历史和恢复事实收口为追加式 Rollout：
+
+- 新 Thread 以 `SESSION_META` 开始严格连续的 canonical Rollout；
+- Transcript、客户端安全 Item 与工具状态用版本化稳定载荷追加，delta 不作为恢复事实；
+- `RolloutReplayer` 可从空状态或 checkpoint + tail 纯函数重建可见历史；
+- Thread 回滚只追加 marker 并调整模型可见投影，不删除原始事实、不撤销外部副作用；
+- Rollback、Transcript 可见性、`HISTORY_ROLLED_BACK` Item 与 Outbox 同事务提交；
+- SSE 使用持久化 Item sequence 和 `Last-Event-ID` 补发，Outbox 只负责提交后唤醒；
+- 命令输出遵循 Codex 的有界结果语义：Worker 持续排空物理流，只把受预算约束的
+  stdout/stderr 预览作为执行结果和恢复事实，不自行增加外部 Artifact 输出链。
+
+详细映射见 [阶段六 Codex Rollout 映射](docs/S6-CODEX-ROLLOUT-MAPPING.md)。
+
+## 阶段七能力
+
+阶段七按 Codex Goal Extension 实现跨 Turn 长任务延续：
+
+- 一个 Thread 当前最多一个 Goal，保持六种公开状态和显式 Token 预算；
+- 注册 `create_goal/get_goal/update_goal/update_plan`，不增加关键词意图分类器；
+- Goal/Plan 当前投影与 canonical Rollout 同事务提交，并用 goalId/revision 和 eventId 防止晚到覆盖；
+- 每次模型采样按 Step 中冻结的 Goal identity 记账；达到预算时向当前 Turn 注入内部上下文；
+- ACTIVE Goal 在 Thread idle 后通过正常 Submission、Task、Lease 与 Harness 启动 continuation；
+- 明确硬额度错误把同一采样 Goal 停止为 `USAGE_LIMITED`，其他终止性 Turn Error 停止为
+  `BLOCKED`；普通 429 仍按可重试限流处理；
+- objective 更新在活动 Turn 中使用 expectedTurnId 的内部 Steer，空闲时启动 continuation；
+- 内部 Goal 上下文在 Turn、Inbox、Transcript 和 Item 中与真实 `USER` 输入分开记录；
+- Plan 是进度事实，不是 Task 或 Goal 的完成合同。
+
+阶段七没有自行增加 Definition of Done 引擎、意图识别、语义漂移评分或 Subagent。详细映射见
+[阶段七 Codex Goal 映射](docs/S7-CODEX-GOAL-MAPPING.md)。
+
 ## Runtime 主流程
 
 ```text
-用户输入
+显式 START：用户消息或内部 continuation
    ↓
-SessionSubmissionLoop
-   ├── 活动任务存在：Steer
-   └── 无活动任务：创建 Turn / Task
+SessionSubmissionLoop.start
+   ├── 已有活动 Turn：ActiveTurnExists，失败关闭
+   └── 无活动 Turn：原子创建 Turn / Task
                          ↓
                   AgentTaskScheduler
                   Lease / Heartbeat
@@ -139,18 +197,26 @@ SessionSubmissionLoop
        Typed Model Stream → 完成项/终态裁决 → ModelStep
                          ↓
                     ToolCallRuntime
-       PLANNED → RUNNING → Terminal / UNKNOWN
+       整批 Policy/Approval → PLANNED → RUNNING → Terminal / UNKNOWN
                          ↓
-       按模型调用顺序回填 Tool Result
+              独立 Worker / Docker Sandbox
                          ↓
-                 下一 Step 或终结
+       按模型调用顺序回填 Tool Result → 下一 Step 或终结
+
+显式 STEER：expectedTurnId + 新输入
+   ↓
+SessionSubmissionLoop.steer
+   ↓
+持久化 Inbox（USER 或 INTERNAL_CONTEXT）
+   ↓
+当前 Turn 的下一安全采样点吸收
 ```
 
 详细设计见 [agent-runtime/README.md](agent-runtime/README.md)、
 [Codex Runtime 对齐分析](docs/CODEX-RUNTIME-ALIGNMENT.md) 与
 [S4.1 Codex 参考语义映射](docs/S4-1-CODEX-SEMANTICS-MAPPING.md)。
 
-## S4.1 真实工程验收
+## 真实工程验收
 
 S4.1 不扩展产品能力，而是把 Codex 的单 Active Turn、SessionTask 终结和中断恢复语义落实为可验证的 Java/MySQL 一致性边界：
 
@@ -195,6 +261,12 @@ docker compose up -d mysql
 - [S4.2 Codex 流式语义映射](docs/S4-2-CODEX-STREAMING-MAPPING.md)
 - [S4.2 验收标准与测试矩阵](docs/S4-2-ACCEPTANCE.md)
 - [S4.2 验收交接记录](docs/S4-2-VERIFICATION-RESULT.md)
+- [阶段五 Codex Execution Harness 映射](docs/S5-CODEX-EXECUTION-HARNESS-MAPPING.md)
+- [阶段五验收标准与测试矩阵](docs/S5-ACCEPTANCE.md)
+- [阶段六 Codex Rollout 映射](docs/S6-CODEX-ROLLOUT-MAPPING.md)
+- [阶段六验收标准与测试矩阵](docs/S6-ACCEPTANCE.md)
+- [阶段七 Codex Goal 映射](docs/S7-CODEX-GOAL-MAPPING.md)
+- [阶段七验收标准与测试矩阵](docs/S7-ACCEPTANCE.md)
 - [阶段四验收标准](docs/PHASE-4-ACCEPTANCE.md)
 - [阶段四变更记录](docs/CHANGELOG-S4.md)
 - [Codex Context Harness 对齐分析](docs/CODEX-CONTEXT-HARNESS-ALIGNMENT.md)

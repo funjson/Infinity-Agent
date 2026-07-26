@@ -42,7 +42,7 @@ dev.infinityagent.model
 | 类 | 职责 |
 |---|---|
 | `ModelProtocol` | 区分 OpenAI Responses、OpenAI Chat Completions 和原生厂商协议。 |
-| `ModelErrorKind` | 把限流、超时、网络、认证、上下文超限、错误请求等异常转换为稳定分类。 |
+| `ModelErrorKind` | 把临时限流、明确硬使用额度、网络、认证、上下文超限和错误请求等异常转换为稳定分类；普通 429 与 `USAGE_LIMIT_EXCEEDED` 严格分离。 |
 | `ModelException` | 模型适配器向 Runtime 抛出的标准异常，携带是否可重试的信息。 |
 
 ### request

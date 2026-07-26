@@ -37,5 +37,11 @@ final class ApplicationYamlTest {
         assertThat(source.containsProperty("infinity.agent.workspace.instruction-fallback-file-names")).isTrue();
         assertThat(source.containsProperty("infinity.agent.workspace.limits.max-file-read-bytes")).isTrue();
         assertThat(source.containsProperty("infinity.agent.workspace.limits.git-command-timeout")).isTrue();
+        assertThat(source.containsProperty(
+                "infinity.agent.execution.sandbox-profiles.workspace-write.run-as-user-id"
+        )).isTrue();
+        assertThat(source.containsProperty(
+                "infinity.agent.execution.sandbox-profiles.workspace-write.maximum-input-bytes"
+        )).isTrue();
     }
 }

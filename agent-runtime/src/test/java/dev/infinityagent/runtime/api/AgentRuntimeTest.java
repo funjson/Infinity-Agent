@@ -17,6 +17,7 @@ import dev.infinityagent.runtime.store.InMemoryAgentStateStore;
 import dev.infinityagent.runtime.store.TranscriptWrite;
 import dev.infinityagent.runtime.support.Sleeper;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
+import dev.infinityagent.runtime.tool.ToolAuthorizationRuntime;
 import dev.infinityagent.runtime.tool.ToolRegistry;
 import dev.infinityagent.runtime.submission.SubmissionDisposition;
 import dev.infinityagent.runtime.submission.SessionSubmissionLoop;
@@ -651,7 +652,11 @@ class AgentRuntimeTest {
                     Sleeper.system()
             );
             ToolCallRuntime toolRuntime = new ToolCallRuntime(
-                    store, worldState, toolExecutor, clock
+                    store,
+                    worldState,
+                    ToolAuthorizationRuntime.trustCatalogForTests(),
+                    toolExecutor,
+                    clock
             );
             AgentHarness harness = new AgentHarness(
                     store,

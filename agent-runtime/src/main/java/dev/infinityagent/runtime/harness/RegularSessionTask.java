@@ -17,6 +17,7 @@ import dev.infinityagent.runtime.store.ItemWrite;
 import dev.infinityagent.runtime.store.ModelOutputBatch;
 import dev.infinityagent.runtime.store.ModelStepPreparation;
 import dev.infinityagent.runtime.store.TranscriptWrite;
+import dev.infinityagent.runtime.store.ToolObservationBatch;
 import dev.infinityagent.runtime.support.Hashing;
 import dev.infinityagent.runtime.tool.ToolBatchResult;
 import dev.infinityagent.domain.transcript.AgentItemType;
@@ -42,6 +43,7 @@ import dev.infinityagent.model.info.ModelInfo;
 import dev.infinityagent.tool.execution.ToolResult;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -132,8 +134,12 @@ public final class RegularSessionTask implements SessionTask {
                 .findLatestCompletedWorldStateSnapshot(task.id())
                 .orElse(null);
         List<TranscriptEntry> taskTranscript = store.listTaskTranscript(task.id());
+        TranscriptEntryType initialInputType = turnContext.initialInputKind()
+                == dev.infinityagent.domain.turn.TurnInputKind.USER
+                ? TranscriptEntryType.USER
+                : TranscriptEntryType.INTERNAL_CONTEXT;
         boolean initialUserRecorded = taskTranscript.stream()
-                .anyMatch(entry -> entry.type() == TranscriptEntryType.USER);
+                .anyMatch(entry -> entry.type() == initialInputType);
         boolean canDrainPendingInput = containsCompletedSampling(taskTranscript);
 
         // 崩溃留下的 ABORTED 或 FINAL_READY Step 也占用采样序号。只依据
@@ -202,7 +208,8 @@ public final class RegularSessionTask implements SessionTask {
                 // Codex 先记录初始上下文，再记录 fresh user input。两条历史与 Step 快照
                 // 一起提交，保证进程在模型调用前退出时也不会留下错误顺序或半状态。
                 preparationTranscripts.add(new TranscriptWrite(
-                        UUID.randomUUID(), TranscriptEntryType.USER,
+                        UUID.randomUUID(),
+                        initialInputType,
                         null, null, null, turnContext.originalUserInput(), preparedAt
                 ));
             }
@@ -269,15 +276,14 @@ public final class RegularSessionTask implements SessionTask {
                     );
                     // 工具可以并行执行，但 Observation 必须按模型原始 call 顺序回填，
                     // 防止不同完成时序改变下一次采样的上下文。
-                    appendToolResultsInModelOrder(
+                    commitToolResultsAndCompleteStep(
                             store,
-                            turnContext,
-                            step,
+                            task,
+                            persistedStep,
                             collected.toolCalls(),
                             batch.orderedResults(),
                             context.clock().instant()
                     );
-                    completeStep(store, task, persistedStep, stepNumber, context.clock().instant());
                     task = store.findTask(task.id()).orElseThrow();
                     continue;
                 }
@@ -373,7 +379,22 @@ public final class RegularSessionTask implements SessionTask {
                 step.toolCatalog().modelDefinitions(),
                 task.maxOutputTokens()
         );
-        return context.modelRuntime().invoke(request, cancellationSignal);
+        Instant startedAt = context.clock().instant();
+        ModelStep result = context.modelRuntime().invoke(request, cancellationSignal);
+        Duration elapsed = Duration.between(startedAt, context.clock().instant());
+        try {
+            // Goal 使用量属于可选生命周期扩展。记账绑定当前 Step 的持久化 Goal
+            // fence；扩展失败不能伪造模型调用失败并触发重复付费重试。
+            context.goalUsageTracker().record(step, result.usage(), elapsed);
+        } catch (RuntimeException accountingFailure) {
+            LOGGER.warn(
+                    "infinity.agent.goal.usage_accounting_failed",
+                    AgentLogContext.task(task.threadId(), task.turnId(), task.id())
+                            .withStep(step.stepId()),
+                    "errorType=" + accountingFailure.getClass().getSimpleName()
+            );
+        }
+        return result;
     }
 
     /**
@@ -645,6 +666,11 @@ public final class RegularSessionTask implements SessionTask {
         List<ModelToolCallOutput> missing = calls.stream()
                 .filter(call -> !completedCallIds.contains(call.callId()))
                 .toList();
+        if (!completedCallIds.isEmpty()) {
+            // 新提交协议中 Tool Result 与 Step 完成不可分割。这里出现结果但 Step 未完成，
+            // 只能来自旧版本半批次或人工损坏；在重新执行任何遗漏工具前必须 fail-closed。
+            throw new IllegalStateException("Incomplete Step contains a partial tool result batch");
+        }
         if (!missing.isEmpty()) {
             // 使用步骤创建时的快照恢复工具目录和 Workspace 基线；如果目录或环境已经
             // 漂移，restore/ToolCallRuntime 会阻断执行并要求重新采样或人工对账。
@@ -654,25 +680,19 @@ public final class RegularSessionTask implements SessionTask {
                     missing,
                     cancellationSignal
             );
-            appendToolResultsInModelOrder(
+            commitToolResultsAndCompleteStep(
                     context.stateStore(),
-                    turn,
-                    restored,
+                    task,
+                    incomplete,
                     missing,
                     batch.orderedResults(),
                     context.clock().instant()
             );
+            return IncompleteStepResume.continueWith(
+                    context.stateStore().findTask(task.id()).orElseThrow()
+            );
         }
-        completeStep(
-                context.stateStore(),
-                task,
-                incomplete,
-                incomplete.sequence(),
-                context.clock().instant()
-        );
-        return IncompleteStepResume.continueWith(
-                context.stateStore().findTask(task.id()).orElseThrow()
-        );
+        throw new IllegalStateException("Tool Step has neither pending calls nor committed results");
     }
 
     /**
@@ -703,7 +723,7 @@ public final class RegularSessionTask implements SessionTask {
     ) {
         cancellationSignal.throwIfCancellationRequested();
         // durable inbox 在一个存储事务中完成 PENDING→CLAIMED→APPLIED，并同时追加
-        // USER Transcript 与 STEER Item。方法返回时不能再次手工追加，否则同一输入
+        // USER/INTERNAL_CONTEXT Transcript 与 STEER Item。方法返回时不能再次手工追加，否则同一输入
         // 会在模型历史中出现两次。
         store.applyPendingInputs(
                 turn.threadId(), turn.turnId(), turn.taskId(), turn.taskAttempt(),
@@ -712,12 +732,22 @@ public final class RegularSessionTask implements SessionTask {
     }
 
     /**
-     * 按模型原始 Tool Call 顺序持久化工具结果。
+     * 按模型原始 Tool Call 顺序原子提交工具结果并完成 Step。
+     *
+     * <p>该方法不再逐条调用 {@code appendTranscript}。结果、Step 状态、任务进度和
+     * 完成事件由 Store 在同一事务中提交，从而保证进程恢复不会重复追加 Tool Result。</p>
+     *
+     * @param store 状态存储
+     * @param task 当前任务
+     * @param persistedStep 已进入工具执行状态的 Step
+     * @param calls 模型原始工具调用顺序
+     * @param results 与调用顺序一一对应的工具结果
+     * @param now 提交时间
      */
-    private static void appendToolResultsInModelOrder(
+    private static void commitToolResultsAndCompleteStep(
             AgentStateStore store,
-            TurnContextSnapshot turn,
-            StepContextSnapshot step,
+            AgentTask task,
+            AgentStep persistedStep,
             List<ModelToolCallOutput> calls,
             List<ToolResult> results,
             Instant now
@@ -725,50 +755,39 @@ public final class RegularSessionTask implements SessionTask {
         if (calls.size() != results.size()) {
             throw new IllegalStateException("工具结果数量与工具调用数量不一致");
         }
+        List<TranscriptWrite> observations = new ArrayList<>(calls.size());
         for (int index = 0; index < calls.size(); index++) {
             ModelToolCallOutput call = calls.get(index);
             ToolResult result = results.get(index);
             if (!call.callId().equals(result.callId())) {
                 throw new IllegalStateException("工具结果顺序与模型调用顺序不一致");
             }
-            store.appendTranscript(
-                    UUID.randomUUID(), turn.threadId(), turn.turnId(), turn.taskId(), step.stepId(),
-                    step.taskAttempt(),
+            observations.add(new TranscriptWrite(
+                    UUID.randomUUID(),
                     TranscriptEntryType.TOOL_RESULT,
-                    call.callId(), call.toolName(), result.success(), result.modelOutput(), now
-            );
+                    call.callId(),
+                    call.toolName(),
+                    result.success(),
+                    result.modelOutput(),
+                    now
+            ));
         }
-    }
-
-    /**
-     * 原子语义上完成步骤、推进任务进度并追加步骤完成事件。
-     *
-     * @param store 状态存储
-     * @param task 当前任务
-     * @param step 当前步骤
-     * @param stepNumber 完成的步骤序号
-     * @param now 完成时间
-     */
-    private static void completeStep(
-            AgentStateStore store,
-            AgentTask task,
-            AgentStep step,
-            int stepNumber,
-            Instant now
-    ) {
-        AgentStep completed = withStepStatus(step, StepStatus.COMPLETED, now);
-        boolean persisted = store.completeStep(
+        AgentStep completed = withStepStatus(persistedStep, StepStatus.COMPLETED, now);
+        boolean persisted = store.commitToolObservationBatch(new ToolObservationBatch(
                 completed,
                 task.attempt(),
+                observations,
                 new ItemWrite(
                         UUID.randomUUID(), AgentItemType.STEP_COMPLETED,
                         EventPayloads.step(
-                                stepNumber, step.taskAttempt(), step.snapshotFingerprint()
+                                persistedStep.sequence(),
+                                persistedStep.taskAttempt(),
+                                persistedStep.snapshotFingerprint()
                         ),
                         now
                 ),
                 now
-        );
+        ));
         if (!persisted) {
             throw new IllegalStateException("步骤完成时 task attempt 已失效：" + task.id());
         }

@@ -35,12 +35,12 @@ dev.infinityagent.tool
 |---|---|
 | `AgentTool` | 工具定义和执行方法的统一接口。 |
 | `ToolDefinition` | 保存名称、中文说明、参数 Schema、副作用、风险、并行语义、幂等性和超时。 |
-| `ToolSideEffect` | 描述只读、Workspace 写、网络访问、外部系统写和宿主修改。 |
+| `ToolSideEffect` | 描述只读、Runtime 状态写、Workspace 写、进程、网络、外部系统写和宿主修改。 |
 | `ToolRisk` | 提供策略层使用的基础风险等级。 |
 | `ToolParallelism` | 声明工具可与其他并行安全工具重叠，还是必须排他执行。 |
 | `ToolIdempotency` | 决定未知终态能否自动重放。 |
 | `ToolCall` | 模型产生的调用标识、工具名和原始参数文本。 |
-| `ToolContext` | 提供 Thread、Turn、Task、Step、快照指纹、Workspace 版本、attempt 和取消信号。 |
+| `ToolContext` | 提供 Thread、Turn、Task、Step、快照指纹、Workspace 版本、持久化 Task attempt 和取消信号；该 attempt 不是网络或工具内部重试次数。 |
 | `ToolResult` | 表示成功、模型可见失败、致命失败、取消和上下文漂移。 |
 | `ToolFailureKind` | 决定失败是否继续模型循环、终结任务或转人工对账。 |
 | `ToolExecutionException` | 工具主动报告的标准化异常，不用于未知的进程级故障。 |
@@ -52,6 +52,8 @@ dev.infinityagent.tool
 - 工具必须持续观察 `CancellationSignal`。
 - 非幂等工具必须准确声明 `NON_IDEMPOTENT`。
 - 修改 Workspace 的工具必须声明副作用，Runtime 才能执行漂移检测。
+- Goal/Plan 等仅修改带 CAS 的内部事实的工具声明 `RUNTIME_STATE_WRITE`；该标记不授予文件、
+  进程、网络或外部系统能力。
 - 工具实现不得自行绕过 Runtime 写入数据库终态。
 
 ## 6. 构建与测试

@@ -80,7 +80,18 @@ public interface AgentStateStore {
      */
     Optional<AgentTask> findTask(UUID taskId);
 
-        /**
+    /**
+     * 查询指定 Thread 最后创建的 Task，无论该任务是否已经进入终态。
+     *
+     * <p>该查询用于进程重启后的生命周期对账。实现必须使用稳定的创建顺序和 Task ID
+     * 作为并列排序条件，不能退化成只查询当前活动任务。</p>
+     *
+     * @param threadId Thread 标识
+     * @return 最近 Task；Thread 尚未产生 Task 时为空
+     */
+    Optional<AgentTask> findLatestTaskForThread(UUID threadId);
+
+    /**
      * 查询指定 Thread 当前唯一的非终态任务。
      */
     Optional<AgentTask> findActiveTaskForThread(UUID threadId);
@@ -136,6 +147,18 @@ public interface AgentStateStore {
             ItemWrite completedItem,
             Instant now
     );
+
+    /**
+     * 原子提交一批工具观察结果并完成对应 Step。
+     *
+     * <p>实现必须保证结果按传入顺序追加、同一 Step/Call 只产生一条工具结果，并在同一
+     * 事务内推进 {@code lastCompletedStep} 与追加 Step 完成事件。重复执行相同批次应保持
+     * 幂等，旧 Task attempt 不得补写历史。</p>
+     *
+     * @param batch 工具结果与 Step 完成聚合命令
+     * @return 本次提交成功或已经以相同事实完成时返回 {@code true}
+     */
+    boolean commitToolObservationBatch(ToolObservationBatch batch);
 
     /**
      * 原子完成 {@code FINAL_READY} Step，并在同一 Thread 一致性边界内裁决成功或继续 Steer。
@@ -279,12 +302,12 @@ public interface AgentStateStore {
             Instant now
     );
 
-        /**
+    /**
      * 按持久化顺序返回 Thread 的全部模型可见历史。
      */
     List<TranscriptEntry> listThreadTranscript(UUID threadId);
 
-        /**
+    /**
      * 返回指定任务产生的会话条目，用于精确恢复未完成步骤。
      */
     List<TranscriptEntry> listTaskTranscript(UUID taskId);
@@ -304,7 +327,7 @@ public interface AgentStateStore {
      */
     List<ToolExecutionRecord> listToolExecutions(UUID taskId);
 
-        /**
+    /**
      * 仅在持久化状态符合预期时原子写入工具终态。
      */
     boolean compareAndSetToolExecution(
@@ -314,12 +337,12 @@ public interface AgentStateStore {
             ToolExecutionRecord replacement
     );
 
-        /**
+    /**
      * 任务中断时按派发边界关闭全部未完成工具调用。
      */
     ToolAbortSummary closeOpenToolExecutionsForAbort(UUID taskId, Instant now);
 
-        /**
+    /**
      * 仅当目标任务仍然活动时，原子写入 Steer 输入。
      */
     Optional<QueuedInput> tryEnqueueInputForActiveTask(
@@ -327,10 +350,35 @@ public interface AgentStateStore {
             UUID threadId,
             UUID targetTurnId,
             UUID targetTaskId,
+            dev.infinityagent.domain.turn.TurnInputKind inputKind,
             String content,
             boolean triggerTurn,
             Instant now
     );
+
+    /**
+     * 兼容公开用户 Steer 的便捷入口，默认把输入标记为真实用户来源。
+     */
+    default Optional<QueuedInput> tryEnqueueInputForActiveTask(
+            UUID publicId,
+            UUID threadId,
+            UUID targetTurnId,
+            UUID targetTaskId,
+            String content,
+            boolean triggerTurn,
+            Instant now
+    ) {
+        return tryEnqueueInputForActiveTask(
+                publicId,
+                threadId,
+                targetTurnId,
+                targetTaskId,
+                dev.infinityagent.domain.turn.TurnInputKind.USER,
+                content,
+                triggerTurn,
+                now
+        );
+    }
 
     /**
      * 在一个事务中认领待处理输入、追加 USER Transcript 与 STEER Item，并确认 APPLIED。
@@ -372,5 +420,23 @@ public interface AgentStateStore {
      * 按序号返回 Thread 的全部生命周期 Item。
      */
     List<AgentItem> listItems(UUID threadId);
+
+    /**
+     * 按客户端安全事件序号读取排他游标之后的有界 Item 页面。
+     *
+     * @param threadId Thread 标识
+     * @param afterExclusive 排他事件游标；初始为零
+     * @param limit 最大返回数量
+     * @return 按 sequence 升序排列的安全 Item
+     */
+    List<AgentItem> listItemsAfter(UUID threadId, long afterExclusive, int limit);
+
+    /**
+     * 返回指定 Thread 当前已经提交的客户端安全事件 head。
+     *
+     * @param threadId Thread 标识
+     * @return 无事件时为零
+     */
+    long latestItemSequence(UUID threadId);
 
 }

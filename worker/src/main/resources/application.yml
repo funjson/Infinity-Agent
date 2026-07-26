@@ -1,0 +1,46 @@
+spring:
+  application:
+    name: infinity-agent-worker
+
+server:
+  port: ${INFINITY_WORKER_PORT:8091}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+infinity:
+  worker:
+    worker-id: ${INFINITY_WORKER_ID:worker-local-1}
+    # 必须由部署环境提供，启动时拒绝空值或过短 Token。
+    authentication-token: ${INFINITY_WORKER_TOKEN:}
+    docker-binary: ${INFINITY_WORKER_DOCKER_BINARY:docker}
+    patch-entrypoint: ${INFINITY_WORKER_PATCH_ENTRYPOINT:/opt/infinity/bin/infinity-sandbox-patch}
+    allowlist-network-name: ${INFINITY_WORKER_ALLOWLIST_NETWORK:}
+    control-timeout: 10s
+    io-drain-timeout: 5s
+    maximum-retained-terminal-executions: 10000
+    workspace-protection-max-entries: 50000
+    workspace-protection-max-depth: 64
+    workspace-protection-max-paths: 512
+    workspaces:
+      default:
+        root: ${INFINITY_WORKER_WORKSPACE_ROOT:}
+    sandbox-profiles:
+      workspace-write:
+        # 必须使用 repo@sha256:... 或 sha256:...，禁止可变 tag。
+        container-image: ${INFINITY_WORKER_SANDBOX_IMAGE:}
+        run-as-user-id: ${INFINITY_WORKER_SANDBOX_UID:1000}
+        run-as-group-id: ${INFINITY_WORKER_SANDBOX_GID:1000}
+        workspace-writable: true
+        root-filesystem-read-only: true
+        network-policy: NONE
+        pid-limit: 256
+        memory-bytes: 1073741824
+        cpu-limit: 2.0
+        temporary-storage-bytes: 268435456
+        maximum-input-bytes: 1048576
+        maximum-output-bytes: 1048576
+        allowed-environment-variables: []

@@ -61,6 +61,15 @@ public final class OpenAiErrorMapper {
     private static ModelException mapServiceFailure(OpenAIServiceException failure) {
         int statusCode = failure.statusCode();
         Duration retryAfter = retryAfter(failure.headers().values("retry-after"));
+        if (isUsageLimitFailure(failure)) {
+            // 只有供应商结构化 code/type 明确表示硬额度耗尽时才使用该终态分类。
+            // 普通 429 仍是可退避限流，禁止通过错误正文关键词把临时拥塞误判为 Goal 终止。
+            return new ModelException(
+                    ModelErrorKind.USAGE_LIMIT_EXCEEDED,
+                    "模型供应商硬使用额度已经耗尽",
+                    failure
+            );
+        }
         if (statusCode == 429) {
             return new ModelException(
                     ModelErrorKind.RATE_LIMIT,
@@ -103,6 +112,26 @@ public final class OpenAiErrorMapper {
                 "模型供应商拒绝请求，状态码=" + statusCode,
                 failure
         );
+    }
+
+    /**
+     * 仅根据供应商结构化错误字段识别不可重试的硬使用额度。
+     *
+     * <p>兼容标识来自 OpenAI 兼容服务常见的稳定 code/type 字段；错误 message 可能包含
+     * 用户数据或临时提示，不参与分类。</p>
+     */
+    private static boolean isUsageLimitFailure(OpenAIServiceException failure) {
+        String code = failure.code().orElse("").toLowerCase(Locale.ROOT);
+        String type = failure.type().orElse("").toLowerCase(Locale.ROOT);
+        return isUsageLimitCode(code) || isUsageLimitCode(type);
+    }
+
+    /** 判断一个规范化结构化标识是否明确代表硬额度耗尽。 */
+    private static boolean isUsageLimitCode(String value) {
+        return value.equals("insufficient_quota")
+                || value.equals("usage_limit_exceeded")
+                || value.equals("billing_hard_limit_reached")
+                || value.equals("insufficient_balance");
     }
 
     /**

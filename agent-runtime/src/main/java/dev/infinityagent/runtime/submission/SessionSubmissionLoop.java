@@ -2,9 +2,11 @@ package dev.infinityagent.runtime.submission;
 
 import dev.infinityagent.logging.InfinityLogger;
 import dev.infinityagent.runtime.api.RunTurnCommand;
-import dev.infinityagent.runtime.api.RunTurnResult;
+import dev.infinityagent.runtime.api.SteerTurnCommand;
 import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.event.EventPayloads;
+import dev.infinityagent.runtime.exception.ActiveTurnExistsException;
+import dev.infinityagent.runtime.exception.SteerTargetMismatchException;
 import dev.infinityagent.runtime.scheduler.ActiveTaskHandle;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
@@ -85,7 +87,7 @@ public final class SessionSubmissionLoop implements AutoCloseable {
         this.dispatcher.submit(this::dispatchLoop);
     }
     /**
-     * 提交用户输入，并同步等待提交循环决定 START 或 STEER。
+     * 提交用户输入，并同步等待提交循环完成新 Turn 的 START 决策。
      *
      * @param command 用户输入命令
      * @return 提交回执
@@ -98,6 +100,22 @@ public final class SessionSubmissionLoop implements AutoCloseable {
         CompletableFuture<SubmissionReceipt> submissionDecision = new CompletableFuture<>();
         offer(new SubmitOperation(command, submissionDecision));
         return awaitDecision(submissionDecision);
+    }
+
+    /**
+     * 显式向调用方预期的活动 Turn 投递 Steer 输入。
+     *
+     * @param command 带 expected Turn fencing 的 Steer 命令
+     * @return 已写入持久化输入队列的 Steer 回执
+     */
+    public SubmissionReceipt steer(SteerTurnCommand command) {
+        Objects.requireNonNull(command, "command must not be null");
+        if (!threadId.equals(command.threadId())) {
+            throw new IllegalArgumentException("command belongs to another thread");
+        }
+        CompletableFuture<SubmissionReceipt> steeringDecision = new CompletableFuture<>();
+        offer(new SteerOperation(command, steeringDecision));
+        return awaitDecision(steeringDecision);
     }
     /**
      * 将中断操作排入与用户输入相同的有序队列。
@@ -143,6 +161,8 @@ public final class SessionSubmissionLoop implements AutoCloseable {
                 }
                 if (operation instanceof SubmitOperation submit) {
                     processSubmit(submit);
+                } else if (operation instanceof SteerOperation steer) {
+                    processSteer(steer);
                 } else if (operation instanceof InterruptOperation interrupt) {
                     processInterrupt(interrupt);
                 }
@@ -162,83 +182,49 @@ public final class SessionSubmissionLoop implements AutoCloseable {
     }
 
     /**
-     * 解析用户输入应当启动新 Turn 还是作为 Steer 注入活动 Turn。
+     * 处理只允许启动新 Turn 的普通用户提交。
      *
-     * <p>该方法只在当前 Thread 的单线程提交循环中执行，因此活动任务检查、Steer
-     * 入队和新任务分配具有稳定顺序；跨 JVM 竞争仍由存储层条件写入裁决。</p>
+     * <p>该方法只在当前 Thread 的单线程提交循环中执行，因此活动任务检查和新任务
+     * 分配具有稳定顺序；跨 JVM 竞争仍由存储层条件写入裁决。</p>
      */
     private void processSubmit(SubmitOperation operation) {
         try {
             // Future 只在消息处理边界完成一次。下层方法返回普通结果，不能跨层持有
-            // 回调对象；这样 START/STEER 分支和异常路径可以按同步流程从上到下阅读。
-            operation.submissionDecision().complete(resolveSubmission(operation.command()));
+            // 回调对象；这样 START 分支和异常路径可以按同步流程从上到下阅读。
+            operation.submissionDecision().complete(startNewTask(operation.command()));
         } catch (RuntimeException failure) {
             operation.submissionDecision().completeExceptionally(failure);
         }
     }
 
     /**
-     * 以同步决策流程解析一次输入应该 START 还是 STEER。
+     * 以同步流程创建并调度一个新的 Turn/Task。
      *
-     * <p>该方法虽然运行在分发器虚拟线程中，但内部不创建额外异步链。唯一需要等待的
-     * 本地任务完成屏障用于解决“观察到活动任务、条件 Steer 时任务刚好结束”的竞争。</p>
+     * <p>该方法虽然运行在分发器虚拟线程中，但内部不创建额外异步链。活动 Turn
+     * 存在时立即返回显式冲突，不等待旧任务结束，也不改变调用语义。</p>
      *
      * @param command 当前用户输入命令
-     * @return STARTED 或 STEERED 回执
+     * @return STARTED 回执
      */
-    private SubmissionReceipt resolveSubmission(RunTurnCommand command) {
+    private SubmissionReceipt startNewTask(RunTurnCommand command) {
         UUID submissionId = UUID.randomUUID();
-        // 最多重读一次活动任务：第一次 Steer 失败可能只是目标任务恰好完成。
-        // 第二次仍无活动任务后才创建新 Turn，防止竞态造成重复分配。
-        for (int resolutionAttempt = 0; resolutionAttempt < 2; resolutionAttempt++) {
-            Optional<ActiveTaskHandle> active = activeTaskForThread();
-            if (active.isEmpty()) {
-                break;
-            }
-            ActiveTaskHandle target = active.orElseThrow();
-            Optional<SubmissionReceipt> steered = trySteer(command, submissionId, target);
-            if (steered.isPresent()) {
-                return steered.orElseThrow();
-            }
-
-            // 当前事务与任务完成发生竞态。对于本地任务，内存完成屏障可以给出确定结果；
-            // 对于远端租约拥有者，在分配新 Turn 前需要再次读取持久化状态。
-            Optional<CompletableFuture<RunTurnResult>> localTaskCompletion =
-                    target.handle().localCompletion();
-            if (localTaskCompletion.isPresent()) {
-                awaitDecision(localTaskCompletion.orElseThrow());
-            }
+        Optional<ActiveTaskHandle> active = activeTaskForThread();
+        if (active.isPresent()) {
+            // Codex 的 turn/start 与 turn/steer 是两个显式协议操作。普通提交不能因为
+            // 观察到活动任务就悄悄改变语义，调用方应携带 expectedTurnId 发起 Steer。
+            throw new ActiveTurnExistsException(threadId, active.orElseThrow().turnId());
         }
-        return startNewTask(command, submissionId);
-    }
-
-    /**
-     * 持久化并调度新的 Turn/Task；跨节点 Active Turn 冲突只允许转化为一次 Steer。
-     *
-     * @param command 当前用户输入命令
-     * @param submissionId 稳定提交标识
-     * @return 新任务回执或并发冲突转换后的 Steer 回执
-     */
-    private SubmissionReceipt startNewTask(RunTurnCommand command, UUID submissionId) {
         AgentTask allocatedTask = null;
         try {
+            // 任务和 Turn 必须先原子持久化，再进入有界调度器，确保 Lease、事件和
+            // 失败补偿都能关联稳定标识。跨节点 START 冲突直接返回冲突，不能自动 Steer。
             AgentTask task;
             try {
-                // 任务和 Turn 必须先原子持久化，再进入有界调度器，确保 Lease、事件和
-                // 失败补偿都能关联稳定标识。
                 task = activeTaskFactory.apply(command);
             } catch (ActiveTaskConflictException conflict) {
-                // 两个 JVM 可能同时看不到 Active Turn。数据库行锁只允许一个 START
-                // 胜出；失败方只针对这个显式裁决重读一次，其他存储异常不能伪装成 Steer。
-                Optional<SubmissionReceipt> steered = resolveConcurrentStartAsSteer(
-                        command,
-                        submissionId,
-                        conflict
-                );
-                if (steered.isPresent()) {
-                    return steered.orElseThrow();
-                }
-                throw conflict;
+                AgentTask winner = stateStore.findTask(conflict.activeTaskId())
+                        .orElseThrow(() -> conflict);
+                throw new ActiveTurnExistsException(threadId, winner.turnId());
             }
             allocatedTask = task;
             TaskHandle handle = scheduler.submit(task.id());
@@ -277,101 +263,76 @@ public final class SessionSubmissionLoop implements AutoCloseable {
     }
 
     /**
-     * 把跨 JVM Active Turn 竞争失败的 fresh input 尝试转换为一次 Steer。
+     * 在 Submission Loop 消息边界完成 Steer 决策 Future。
      *
-     * <p>该方法只重读一次活动任务，也只调用一次
-     * {@link AgentStateStore#tryEnqueueInputForActiveTask}。若胜出任务已经结束或再次发生
-     * 状态竞争，则保留原 {@link ActiveTaskConflictException} 失败；不能循环重试并把输入
-     * 投递到语义上不同的后续 Turn。</p>
-     *
-     * @param command 当前用户输入命令
-     * @param submissionId 稳定提交标识
-     * @param conflict Store 返回的活动槽位竞争裁决
-     * @return 成功投递时返回 Steer 回执，目标任务已变化时返回空
+     * @param operation 显式 Steer 操作
      */
-    private Optional<SubmissionReceipt> resolveConcurrentStartAsSteer(
-            RunTurnCommand command,
-            UUID submissionId,
-            ActiveTaskConflictException conflict
-    ) {
-        Optional<ActiveTaskHandle> active = activeTaskForThread();
-        if (active.isEmpty()) {
-            LOGGER.warn(
-                    "infinity.agent.input.start_conflict_unresolved",
-                    threadId,
-                    null,
-                    conflict.activeTaskId(),
-                    "submissionId=" + submissionId + " reason=ACTIVE_TASK_NOT_FOUND"
-            );
-            return Optional.empty();
+    private void processSteer(SteerOperation operation) {
+        try {
+            operation.steeringDecision().complete(resolveSteer(operation.command()));
+        } catch (RuntimeException failure) {
+            operation.steeringDecision().completeExceptionally(failure);
         }
-
-        ActiveTaskHandle target = active.orElseThrow();
-        Optional<SubmissionReceipt> steered = trySteer(command, submissionId, target);
-        if (steered.isEmpty()) {
-            LOGGER.warn(
-                    "infinity.agent.input.start_conflict_unresolved",
-                    threadId,
-                    target.turnId(),
-                    target.taskId(),
-                    "submissionId=" + submissionId + " reason=ACTIVE_TASK_CHANGED"
-            );
-            return Optional.empty();
-        }
-        LOGGER.info(
-                "infinity.agent.input.start_conflict_resolved",
-                threadId,
-                target.turnId(),
-                target.taskId(),
-                "submissionId=" + submissionId
-                        + " winningTaskId=" + conflict.activeTaskId()
-        );
-        return steered;
     }
 
     /**
-     * 以条件写入方式把输入投递给仍处于活动状态的目标任务。
+     * 校验 expected Turn 后，以条件写入方式投递 Steer 输入。
      *
-     * <p>该方法只返回普通结果，不完成 Submission Future。异步响应边界统一保留在
-     * {@link #processSubmit(SubmitOperation)}，避免深层分支提前完成等待方。</p>
-     *
-     * @param command 当前用户输入命令
-     * @param submissionId 稳定提交标识
-     * @param target 当前观察到的活动任务
-     * @return 条件写入成功时返回回执，失去活动任务竞争时返回空
+     * @param command 显式 Steer 命令
+     * @return 已写入持久化 Inbox 的回执
      */
-    private Optional<SubmissionReceipt> trySteer(
-            RunTurnCommand command,
-            UUID submissionId,
-            ActiveTaskHandle target
-    ) {
+    private SubmissionReceipt resolveSteer(SteerTurnCommand command) {
+        ActiveTaskHandle target = activeTaskForThread().orElseThrow(() ->
+                new SteerTargetMismatchException(
+                        threadId,
+                        command.expectedTurnId(),
+                        null
+                )
+        );
+        if (!target.turnId().equals(command.expectedTurnId())) {
+            throw new SteerTargetMismatchException(
+                    threadId,
+                    command.expectedTurnId(),
+                    target.turnId()
+            );
+        }
         Optional<QueuedInput> queued = stateStore.tryEnqueueInputForActiveTask(
-                submissionId,
+                command.messageId(),
                 threadId,
-                target.turnId(),
+                command.expectedTurnId(),
                 target.taskId(),
+                command.inputKind(),
                 command.userMessage(),
                 false,
                 clock.instant()
         );
         if (queued.isEmpty()) {
-            return Optional.empty();
+            // 条件写入失败表示目标在读取与提交之间终结或被替换。不得重读并把同一
+            // 输入投递给后来创建的 Turn，否则 expectedTurnId fencing 将失去意义。
+            UUID actualTurnId = activeTaskForThread()
+                    .map(ActiveTaskHandle::turnId)
+                    .orElse(null);
+            throw new SteerTargetMismatchException(
+                    threadId,
+                    command.expectedTurnId(),
+                    actualTurnId
+            );
         }
         LOGGER.info(
                 "infinity.agent.input.steered",
                 threadId,
                 target.turnId(),
                 target.taskId(),
-                "submissionId=" + submissionId + " localOwner=" + target.handle().isLocal()
+                "messageId=" + command.messageId() + " localOwner=" + target.handle().isLocal()
         );
-        return Optional.of(new SubmissionReceipt(
-                submissionId,
+        return new SubmissionReceipt(
+                command.messageId(),
                 threadId,
                 target.turnId(),
                 target.taskId(),
                 SubmissionDisposition.STEERED,
                 target.handle()
-        ));
+        );
     }
 
     /**
@@ -523,7 +484,8 @@ public final class SessionSubmissionLoop implements AutoCloseable {
     /**
      * Thread 级提交循环能够处理的封闭操作集合。
      */
-    private sealed interface Operation permits SubmitOperation, InterruptOperation, StopOperation {
+    private sealed interface Operation permits SubmitOperation, SteerOperation,
+            InterruptOperation, StopOperation {
         /**
          * 当分发器关闭时通知等待方；无返回值的停止操作保持空实现。
          *
@@ -547,6 +509,24 @@ public final class SessionSubmissionLoop implements AutoCloseable {
         @Override
         public void fail(RuntimeException failure) {
             submissionDecision.completeExceptionally(failure);
+        }
+    }
+
+    /**
+     * 封装一次带 expected Turn fencing 的显式 Steer 及其异步回复。
+     */
+    private record SteerOperation(
+            SteerTurnCommand command,
+            CompletableFuture<SubmissionReceipt> steeringDecision
+    ) implements Operation {
+        /**
+         * 在 Steer 无法分发时向等待方传播异常。
+         *
+         * @param failure 分发异常
+         */
+        @Override
+        public void fail(RuntimeException failure) {
+            steeringDecision.completeExceptionally(failure);
         }
     }
 

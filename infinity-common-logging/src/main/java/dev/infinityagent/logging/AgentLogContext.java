@@ -25,6 +25,23 @@ public record AgentLogContext(
     }
 
     /**
+     * 创建只携带 Thread 标识的日志上下文。
+     *
+     * @param threadId Agent 会话标识
+     * @return Thread 级日志上下文
+     */
+    public static AgentLogContext thread(UUID threadId) {
+        return new AgentLogContext(
+                null,
+                Objects.requireNonNull(threadId, "threadId 不能为空"),
+                null,
+                null,
+                null,
+                null
+        );
+    }
+
+    /**
      * 创建任务级日志上下文。
      *
      * @param threadId Agent 会话标识

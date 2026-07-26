@@ -7,11 +7,13 @@ import dev.infinityagent.runtime.cancellation.TaskAbortReason;
 import dev.infinityagent.runtime.cancellation.ToolAbortSummary;
 import dev.infinityagent.runtime.event.EventPayloads;
 import dev.infinityagent.runtime.exception.FatalToolExecutionException;
+import dev.infinityagent.runtime.exception.ApprovalRequiredException;
 import dev.infinityagent.runtime.exception.MaximumStepsExceededException;
 import dev.infinityagent.runtime.exception.ModelConfigurationDriftException;
 import dev.infinityagent.runtime.exception.ModelResponseTerminatedException;
 import dev.infinityagent.runtime.exception.ReconciliationRequiredException;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.goal.GoalUsageTracker;
 import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.store.FinalResponseFinalization;
@@ -69,6 +71,8 @@ public final class AgentHarness {
     private final TurnModelSnapshotResolver modelSnapshotResolver;
     private final ModelInvocationRuntime modelRuntime;
     private final ToolCallRuntime toolRuntime;
+    private final GoalUsageTracker goalUsageTracker;
+    private final TurnErrorListener turnErrorListener;
     private final Clock clock;
     private final Map<TaskKind, SessionTask> taskImplementations;
     private final Map<UUID, Object> finalizationLocks = new ConcurrentHashMap<>();
@@ -77,6 +81,7 @@ public final class AgentHarness {
      *
      * @param stateStore 持久化状态端口
      * @param stepContextFactory 步骤快照工厂
+     * @param modelInfoCatalog 当前节点模型目录
      * @param modelRuntime 模型调用运行时
      * @param toolRuntime 工具调用运行时
      * @param clock 统一时钟
@@ -91,6 +96,78 @@ public final class AgentHarness {
             Clock clock,
             List<? extends SessionTask> tasks
     ) {
+        this(
+                stateStore,
+                stepContextFactory,
+                modelInfoCatalog,
+                modelRuntime,
+                toolRuntime,
+                GoalUsageTracker.noop(),
+                TurnErrorListener.noop(),
+                clock,
+                tasks
+        );
+    }
+
+    /**
+     * 创建带 Goal 使用量扩展的统一任务生命周期外壳。
+     *
+     * @param stateStore 持久化状态端口
+     * @param stepContextFactory 步骤快照工厂
+     * @param modelInfoCatalog 当前节点模型目录
+     * @param modelRuntime 模型调用运行时
+     * @param toolRuntime 工具调用运行时
+     * @param goalUsageTracker Goal 使用量记录扩展
+     * @param clock 统一时钟
+     * @param tasks 已注册的 SessionTask 实现
+     */
+    public AgentHarness(
+            AgentStateStore stateStore,
+            StepContextFactory stepContextFactory,
+            ModelInfoCatalog modelInfoCatalog,
+            ModelInvocationRuntime modelRuntime,
+            ToolCallRuntime toolRuntime,
+            GoalUsageTracker goalUsageTracker,
+            Clock clock,
+            List<? extends SessionTask> tasks
+    ) {
+        this(
+                stateStore,
+                stepContextFactory,
+                modelInfoCatalog,
+                modelRuntime,
+                toolRuntime,
+                goalUsageTracker,
+                TurnErrorListener.noop(),
+                clock,
+                tasks
+        );
+    }
+
+    /**
+     * 创建带 Goal 记账和 Turn Error 生命周期扩展的统一任务外壳。
+     *
+     * @param stateStore 持久化状态端口
+     * @param stepContextFactory 步骤快照工厂
+     * @param modelInfoCatalog 当前节点模型目录
+     * @param modelRuntime 模型调用运行时
+     * @param toolRuntime 工具调用运行时
+     * @param goalUsageTracker Goal 使用量记录扩展
+     * @param turnErrorListener Turn 错误终态扩展
+     * @param clock 统一时钟
+     * @param tasks 已注册的 SessionTask 实现
+     */
+    public AgentHarness(
+            AgentStateStore stateStore,
+            StepContextFactory stepContextFactory,
+            ModelInfoCatalog modelInfoCatalog,
+            ModelInvocationRuntime modelRuntime,
+            ToolCallRuntime toolRuntime,
+            GoalUsageTracker goalUsageTracker,
+            TurnErrorListener turnErrorListener,
+            Clock clock,
+            List<? extends SessionTask> tasks
+    ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.stepContextFactory = Objects.requireNonNull(
                 stepContextFactory,
@@ -102,6 +179,14 @@ public final class AgentHarness {
         ));
         this.modelRuntime = Objects.requireNonNull(modelRuntime, "modelRuntime must not be null");
         this.toolRuntime = Objects.requireNonNull(toolRuntime, "toolRuntime must not be null");
+        this.goalUsageTracker = Objects.requireNonNull(
+                goalUsageTracker,
+                "goalUsageTracker must not be null"
+        );
+        this.turnErrorListener = Objects.requireNonNull(
+                turnErrorListener,
+                "turnErrorListener must not be null"
+        );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         Objects.requireNonNull(tasks, "tasks must not be null");
         Map<TaskKind, SessionTask> mapped = new EnumMap<>(TaskKind.class);
@@ -153,6 +238,7 @@ public final class AgentHarness {
                 modelSnapshotResolver,
                 modelRuntime,
                 toolRuntime,
+                goalUsageTracker,
                 clock
         );
         try {
@@ -176,6 +262,25 @@ public final class AgentHarness {
             TaskAbortReason reason = cancellationReason(cancellationSignal);
             implementation.abort(context, reason);
             return abort(task.id(), reason);
+        } catch (ApprovalRequiredException pendingApproval) {
+            // Approval Store 已经在同一事务中把 Task、Turn 与 Thread 推进到
+            // WAITING_APPROVAL。Harness 不终结 Task，也不阻塞等待用户；返回持久化
+            // 快照后由 Scheduler 释放 Lease 和本地执行槽位。
+            if (cancellationSignal.isCancellationRequested()) {
+                return abort(task.id(), cancellationReason(cancellationSignal));
+            }
+            AgentTask waiting = requireTask(task.id());
+            if (waiting.status() != TaskStatus.WAITING_APPROVAL) {
+                throw new IllegalStateException("Approval request did not suspend task");
+            }
+            LOGGER.info(
+                    "infinity.agent.approval.waiting",
+                    waiting.threadId(),
+                    waiting.turnId(),
+                    waiting.id(),
+                    "approvalRequestId=" + pendingApproval.request().id()
+            );
+            return currentResult(waiting, "", "APPROVAL_REQUIRED");
         } catch (ModelResponseTerminatedException terminated) {
             // 模型已经返回非正常终态时，取消请求仍具有更高优先级；否则由 Harness
             // 一次提交安全输出、FAILED Step 与 Task/Turn/Thread，消除恢复重采样窗口。
@@ -529,7 +634,7 @@ public final class AgentHarness {
                     "abortedBeforeDispatch=" + toolAbortSummary.abortedBeforeDispatch()
                             + " unknownAfterDispatch=" + toolAbortSummary.unknownAfterDispatch()
             );
-            return new RunTurnResult(
+            RunTurnResult result = new RunTurnResult(
                     task.threadId(),
                     task.turnId(),
                     task.id(),
@@ -540,6 +645,8 @@ public final class AgentHarness {
                     "",
                     errorCode
             );
+            notifyTurnError(task, result, turnErrorKind(failure));
+            return result;
         }
     }
 
@@ -598,7 +705,7 @@ public final class AgentHarness {
                             + " transcriptItems=" + terminated.transcripts().size()
                             + " observationItems=" + terminated.items().size()
             );
-            return new RunTurnResult(
+            RunTurnResult result = new RunTurnResult(
                     task.threadId(),
                     task.turnId(),
                     task.id(),
@@ -609,7 +716,43 @@ public final class AgentHarness {
                     "",
                     terminated.errorCode()
             );
+            notifyTurnError(task, result, TurnErrorKind.TURN_ERROR);
+            return result;
         }
+    }
+
+    /**
+     * 在任务错误事实提交后隔离调用 Turn 生命周期扩展。
+     *
+     * <p>扩展失败不能回滚或覆盖已经持久化的 Task/Turn 终态；它只会产生安全日志，后续由
+     * 扩展自身的持久化恢复语义处理。</p>
+     */
+    private void notifyTurnError(
+            AgentTask task,
+            RunTurnResult result,
+            TurnErrorKind errorKind
+    ) {
+        try {
+            turnErrorListener.onTurnError(task, result, errorKind);
+        } catch (RuntimeException listenerFailure) {
+            LOGGER.warn(
+                    "infinity.agent.turn.error_listener_failed",
+                    task.threadId(),
+                    task.turnId(),
+                    task.id(),
+                    "errorKind=" + errorKind.name()
+                            + " errorType=" + listenerFailure.getClass().getSimpleName()
+            );
+        }
+    }
+
+    /** 根据稳定模型错误分类区分硬额度与普通终止性 Turn 错误。 */
+    private static TurnErrorKind turnErrorKind(RuntimeException failure) {
+        if (failure instanceof ModelException modelFailure
+                && modelFailure.kind() == dev.infinityagent.model.exception.ModelErrorKind.USAGE_LIMIT_EXCEEDED) {
+            return TurnErrorKind.USAGE_LIMIT_EXCEEDED;
+        }
+        return TurnErrorKind.TURN_ERROR;
     }
 
     /**

@@ -95,6 +95,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     private AgentTurn insertTurn(
             UUID turnId,
             UUID threadId,
+            dev.infinityagent.domain.turn.TurnInputKind inputKind,
             String userInput,
             Instant now
     ) {
@@ -103,7 +104,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
                 .filter(turn -> turn.threadId().equals(threadId))
                 .count() + 1L;
         AgentTurn turn = new AgentTurn(
-                turnId, threadId, sequence, TurnStatus.CREATED, userInput, now, now
+                turnId, threadId, sequence, TurnStatus.CREATED, inputKind, userInput, now, now
         );
         if (turns.putIfAbsent(turnId, turn) != null) {
             throw new IllegalArgumentException("Turn already exists: " + turnId);
@@ -124,7 +125,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
         AgentTurn current = require(turns, turnId, "turn");
         turns.put(turnId, new AgentTurn(
                 current.id(), current.threadId(), current.sequence(), status,
-                current.userInput(), current.createdAt(), now
+                current.inputKind(), current.userInput(), current.createdAt(), now
         ));
     }
     /**
@@ -151,11 +152,12 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
             throw new ActiveTaskConflictException(task.threadId(), active.orElseThrow().id());
         }
         AgentTurn turn = insertTurn(
-                task.turnId(), task.threadId(), creation.userInput(), creation.createdAt()
+                task.turnId(), task.threadId(), creation.inputKind(),
+                creation.userInput(), creation.createdAt()
         );
         turns.put(turn.id(), new AgentTurn(
                 turn.id(), turn.threadId(), turn.sequence(), TurnStatus.QUEUED,
-                turn.userInput(), turn.createdAt(), creation.createdAt()
+                turn.inputKind(), turn.userInput(), turn.createdAt(), creation.createdAt()
         ));
         insertTaskInternal(task);
         appendItemInternal(task, null, creation.userMessageItem());
@@ -169,6 +171,21 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     public synchronized Optional<AgentTask> findTask(UUID taskId) {
         return Optional.ofNullable(tasks.get(taskId));
     }
+
+    /**
+     * 按创建时间和 Task ID 的稳定倒序返回 Thread 最近任务。
+     *
+     * <p>测试存储与 MySQL 实现保持相同语义，确保启动恢复测试不会因为 Map 迭代顺序而偶发漂移。</p>
+     */
+    @Override
+    public synchronized Optional<AgentTask> findLatestTaskForThread(UUID threadId) {
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        return tasks.values().stream()
+                .filter(task -> task.threadId().equals(threadId))
+                .max(Comparator.comparing(AgentTask::createdAt)
+                        .thenComparing(task -> task.id().toString()));
+    }
+
     /**
      * 查询符合条件的持久化对象；未命中时返回空结果。
      */
@@ -280,6 +297,50 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
         steps.put(completedStep.id(), completedStep);
         tasks.put(task.id(), task.completeStep(completedStep.sequence(), now));
         appendItemInternal(task, completedStep.id(), completedItem);
+        return true;
+    }
+
+    /**
+     * 在同一内存一致性边界内提交全部工具结果并完成 Step。
+     */
+    @Override
+    public synchronized boolean commitToolObservationBatch(ToolObservationBatch batch) {
+        AgentStep completedStep = batch.completedStep();
+        AgentTask task = tasks.get(completedStep.taskId());
+        AgentStep current = steps.get(completedStep.id());
+        if (task == null || current == null
+                || task.attempt() != batch.expectedTaskAttempt()
+                || current.taskAttempt() != completedStep.taskAttempt()
+                || task.status().isTerminal()) {
+            return false;
+        }
+
+        validateToolObservationBatch(batch, task, current);
+        List<TranscriptEntry> existing = transcript.stream()
+                .filter(entry -> completedStep.id().equals(entry.stepId()))
+                .filter(entry -> entry.type() == TranscriptEntryType.TOOL_RESULT)
+                .toList();
+        if (current.status() == StepStatus.COMPLETED) {
+            // 恢复或网络重试可能重放同一聚合命令。只有全部 Call 都已存在时才把它视为
+            // 幂等成功；不完整的已完成 Step 表示旧数据损坏，不能静默补写历史。
+            return batch.observations().stream().allMatch(write -> existing.stream().anyMatch(
+                    entry -> Objects.equals(entry.callId(), write.callId())
+                            && Objects.equals(entry.content(), write.content())
+                            && Objects.equals(entry.success(), write.success())
+            ));
+        }
+        if (!existing.isEmpty()) {
+            // 新提交边界不接纳旧版逐条写入留下的半批次。恢复器必须显式识别并处理，
+            // 否则无法证明 Observation 的原始顺序和唯一性。
+            throw new IllegalStateException("Step contains a partial tool observation batch");
+        }
+
+        for (TranscriptWrite observation : batch.observations()) {
+            appendTranscriptInternal(task, completedStep.id(), observation);
+        }
+        steps.put(completedStep.id(), completedStep);
+        tasks.put(task.id(), task.completeStep(completedStep.sequence(), batch.committedAt()));
+        appendItemInternal(task, completedStep.id(), batch.completedItem());
         return true;
     }
 
@@ -499,7 +560,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
         toolExecutions.putAll(adoptedExecutions);
         turns.put(turn.id(), new AgentTurn(
                 turn.id(), turn.threadId(), turn.sequence(), TurnStatus.RECOVERING,
-                turn.userInput(), turn.createdAt(), now
+                turn.inputKind(), turn.userInput(), turn.createdAt(), now
         ));
         threads.put(thread.id(), new AgentThread(
                 thread.id(), thread.modelRef(), thread.workspaceRef(), ThreadStatus.RECOVERING,
@@ -901,10 +962,26 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
             UUID threadId,
             UUID targetTurnId,
             UUID targetTaskId,
+            dev.infinityagent.domain.turn.TurnInputKind inputKind,
             String content,
             boolean triggerTurn,
             Instant now
     ) {
+        QueuedInput duplicate = queuedInputs.stream()
+                .filter(existing -> existing.publicId().equals(publicId))
+                .findFirst()
+                .orElse(null);
+        if (duplicate != null) {
+            if (!duplicate.threadId().equals(threadId)
+                    || !duplicate.targetTurnId().equals(targetTurnId)
+                    || !duplicate.targetTaskId().equals(targetTaskId)
+                    || duplicate.inputKind() != inputKind
+                    || !duplicate.content().equals(content)
+                    || duplicate.triggerTurn() != triggerTurn) {
+                throw new IllegalStateException("输入 publicId 已绑定到其他事实");
+            }
+            return Optional.of(duplicate);
+        }
         AgentTask task = tasks.get(targetTaskId);
         if (task == null
                 || !task.threadId().equals(threadId)
@@ -915,7 +992,7 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
         }
         QueuedInput input = new QueuedInput(
                 inputSequence.incrementAndGet(), publicId, threadId, targetTurnId,
-                task.id(), task.attempt(), content, triggerTurn, InputStatus.PENDING,
+                task.id(), task.attempt(), inputKind, content, triggerTurn, InputStatus.PENDING,
                 null, null, now
         );
         queuedInputs.add(input);
@@ -947,15 +1024,23 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
             }
             QueuedInput completed = new QueuedInput(
                     input.sequence(), input.publicId(), input.threadId(), input.targetTurnId(),
-                    input.targetTaskId(), input.taskAttempt(), input.content(), input.triggerTurn(),
+                    input.targetTaskId(), input.taskAttempt(), input.inputKind(),
+                    input.content(), input.triggerTurn(),
                     InputStatus.APPLIED, now, now, input.createdAt()
             );
             appendTranscriptInternal(task, null, new TranscriptWrite(
-                    input.publicId(), TranscriptEntryType.USER, null, null, null,
+                    input.publicId(),
+                    input.inputKind() == dev.infinityagent.domain.turn.TurnInputKind.USER
+                            ? TranscriptEntryType.USER
+                            : TranscriptEntryType.INTERNAL_CONTEXT,
+                    null, null, null,
                     input.content(), now
             ));
             appendItemInternal(task, null, new ItemWrite(
-                    UUID.randomUUID(), AgentItemType.STEER_MESSAGE,
+                    UUID.randomUUID(),
+                    input.inputKind() == dev.infinityagent.domain.turn.TurnInputKind.USER
+                            ? AgentItemType.STEER_MESSAGE
+                            : AgentItemType.INTERNAL_CONTEXT_ADDED,
                     "{\"inputId\":\"" + input.publicId() + "\"}", now
             ));
             queuedInputs.set(index, completed);
@@ -1035,6 +1120,38 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
     }
 
     /**
+     * 按排他游标返回有界客户端安全事件页面。
+     */
+    @Override
+    public synchronized List<AgentItem> listItemsAfter(
+            UUID threadId,
+            long afterExclusive,
+            int limit
+    ) {
+        if (afterExclusive < 0 || limit < 1) {
+            throw new IllegalArgumentException("Invalid item cursor or limit");
+        }
+        return items.stream()
+                .filter(item -> item.threadId().equals(threadId))
+                .filter(item -> item.sequence() > afterExclusive)
+                .sorted(Comparator.comparingLong(AgentItem::sequence))
+                .limit(limit)
+                .toList();
+    }
+
+    /**
+     * 返回 Thread 当前最大 Item sequence。
+     */
+    @Override
+    public synchronized long latestItemSequence(UUID threadId) {
+        return items.stream()
+                .filter(item -> item.threadId().equals(threadId))
+                .mapToLong(AgentItem::sequence)
+                .max()
+                .orElse(0L);
+    }
+
+    /**
      * 校验 Task、Turn、Thread、Step 与期望 attempt 是否属于同一执行代次。
      */
     private boolean matchesAttempt(
@@ -1089,6 +1206,36 @@ public final class InMemoryAgentStateStore implements AgentStateStore {
         );
         items.add(item);
         return item;
+    }
+
+    /**
+     * 在发生任何内存写入前校验工具观察批次的关联关系和 Call 唯一性。
+     *
+     * @param batch 待提交批次
+     * @param task 当前任务
+     * @param current 当前 Step
+     */
+    private static void validateToolObservationBatch(
+            ToolObservationBatch batch,
+            AgentTask task,
+            AgentStep current
+    ) {
+        AgentStep completedStep = batch.completedStep();
+        if (completedStep.status() != StepStatus.COMPLETED
+                || !current.taskId().equals(task.id())
+                || current.sequence() != completedStep.sequence()) {
+            throw new IllegalArgumentException("Invalid completed Step in tool observation batch");
+        }
+        Set<String> callIds = new java.util.HashSet<>();
+        for (TranscriptWrite observation : batch.observations()) {
+            if (observation.type() != TranscriptEntryType.TOOL_RESULT
+                    || observation.callId() == null
+                    || !callIds.add(observation.callId())) {
+                throw new IllegalArgumentException(
+                        "Tool observation batch requires unique TOOL_RESULT call IDs"
+                );
+            }
+        }
     }
 
     /**

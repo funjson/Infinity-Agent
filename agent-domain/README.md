@@ -83,8 +83,9 @@ AgentThread
 |---|---|
 | `AgentThread` | 可持续接收多个 Turn 的会话聚合，保存 Provider、模型、工作区绑定和会话级状态。 |
 | `ThreadStatus` | 定义会话的创建、空闲、运行、恢复、失败和归档状态。 |
-| `AgentTurn` | 一次用户输入到 Agent 终止响应之间的持久化轮次。 |
+| `AgentTurn` | 一次显式用户输入或 Runtime 内部 contextual input 到 Agent 终止响应之间的持久化轮次。 |
 | `TurnStatus` | 定义轮次的创建、运行、恢复、等待、完成、失败、中断等状态。 |
+| `TurnInputKind` | 区分真实 `USER` 输入与 Goal continuation 等 `INTERNAL_CONTEXT`，防止内部控制文本冒充用户消息。 |
 
 ### task
 
@@ -95,7 +96,7 @@ AgentThread
 | `TaskKind` | 区分普通执行、审查、压缩等可扩展 SessionTask 类型。 |
 | `AgentStep` | 一次模型采样及其工具批次，保存该次采样真实使用的快照指纹和 Workspace 修订。 |
 | `StepStatus` | 区分模型执行、工具执行、`FINAL_READY` 恢复检查点、完成、失败和中断状态。 |
-| `QueuedInput` | 保存绑定目标 Task 与 task attempt 的 Steer 输入，并记录认领、应用时间。 |
+| `QueuedInput` | 保存绑定目标 Turn、Task 与 task attempt 的用户或内部 contextual Steer，并记录来源、认领和应用时间。 |
 | `InputStatus` | 定义 Steer 收件箱的 `PENDING`、`CLAIMED`、`APPLIED` 三阶段状态。 |
 
 ### tool
@@ -110,10 +111,10 @@ AgentThread
 | 类 | 职责 |
 |---|---|
 | `TranscriptEntry` | Provider 无关的模型历史条目，可在重启后重建模型请求。 |
-| `TranscriptEntryType` | 区分用户原始输入、上下文型用户片段、开发者约束、助手文本、工具调用和工具结果。 |
+| `TranscriptEntryType` | 区分用户原始输入、Runtime 内部上下文、普通上下文片段、开发者约束、助手文本、工具调用和工具结果。 |
 | `ProviderStateRef` | 保存 Responses reasoning item 或 Chat `reasoning_content` 的归属、线协议、类型与可回放性，防止跨供应商串用。 |
 | `AgentItem` | 面向客户端、审计和诊断的追加式事件。 |
-| `AgentItemType` | 定义任务、步骤、模型、工具、中断、恢复和 Steer 等事件类型。 |
+| `AgentItemType` | 定义任务、步骤、模型、工具、审批、历史回滚、中断、恢复、用户 Steer 和 `INTERNAL_CONTEXT_ADDED` 等客户端安全事件类型。 |
 
 ## 6. 关键状态约束
 
@@ -122,7 +123,8 @@ AgentThread
 - 非幂等工具处于 `UNKNOWN` 时不得自动重放。
 - 一个 Thread 同一时刻只允许一个活动 Task。
 - 旧 Task attempt 的 Transcript、Item、Step 与 Tool 结果不得写入新 attempt。
-- Steer 输入应用后保留为 `APPLIED`，不能通过物理删除表示已经消费。
+- Steer 输入应用后保留为 `APPLIED`，不能通过物理删除表示已经消费；`inputKind` 必须从 Inbox
+  原样传播到 Transcript 和 Item，内部上下文不能降级成 `USER`。
 - Provider State 必须保留 Transcript 原始顺序；只有归属、线协议、状态类型和可回放性均匹配时才能进入下一次模型请求。
 - `ModelRef` 与 `WorkspaceRef` 在领域边界再次校验长度，HTTP 校验不能替代非 HTTP 调用的持久化约束。
 - `TaskModelSnapshot` 是 Task 的模型执行契约事实；恢复节点只能证明自己兼容，不能用当前目录覆盖该快照。可信基础指令必须按原文冻结，但 `toString()` 与指纹源只能使用脱敏标记或 SHA-256；API Key 不得进入领域对象。

@@ -55,6 +55,7 @@ public final class AgentTaskScheduler implements AutoCloseable {
     private final Semaphore admissionSlots;
     private final ExecutorService taskExecutor;
     private final ScheduledExecutorService heartbeatExecutor;
+    private final TaskCompletionListener completionListener;
     private final Map<UUID, RunningTask> runningByTask = new ConcurrentHashMap<>();
     private final Map<UUID, UUID> runningByThread = new ConcurrentHashMap<>();
     private final Object admissionLock = new Object();
@@ -74,6 +75,25 @@ public final class AgentTaskScheduler implements AutoCloseable {
             Clock clock,
             AgentHarnessConfig config
     ) {
+        this(stateStore, harness, clock, config, TaskCompletionListener.noop());
+    }
+
+    /**
+     * 使用 Runtime 配置和 Thread Idle 扩展创建生产调度器。
+     *
+     * @param stateStore 持久化状态端口
+     * @param harness 任务生命周期外壳
+     * @param clock 统一时钟
+     * @param config 调度容量、租约和中断配置
+     * @param completionListener 释放任务所有权后接收完成通知的扩展
+     */
+    public AgentTaskScheduler(
+            AgentStateStore stateStore,
+            AgentHarness harness,
+            Clock clock,
+            AgentHarnessConfig config,
+            TaskCompletionListener completionListener
+    ) {
         this(
                 stateStore,
                 harness,
@@ -86,7 +106,8 @@ public final class AgentTaskScheduler implements AutoCloseable {
                 Executors.newVirtualThreadPerTaskExecutor(),
                 Executors.newSingleThreadScheduledExecutor(
                         Thread.ofPlatform().name("infinity-agent-heartbeat", 0).factory()
-                )
+                ),
+                completionListener
         );
     }
 
@@ -116,6 +137,49 @@ public final class AgentTaskScheduler implements AutoCloseable {
             ExecutorService taskExecutor,
             ScheduledExecutorService heartbeatExecutor
     ) {
+        this(
+                stateStore,
+                harness,
+                clock,
+                leaseDuration,
+                gracefulCancellationTimeout,
+                maxConcurrentTasks,
+                submissionQueueCapacity,
+                schedulerId,
+                taskExecutor,
+                heartbeatExecutor,
+                TaskCompletionListener.noop()
+        );
+    }
+
+    /**
+     * 创建可注入完整执行资源和完成监听器的调度器。
+     *
+     * @param stateStore 持久化状态端口
+     * @param harness 任务生命周期外壳
+     * @param clock 统一时钟
+     * @param leaseDuration 单次租约有效期
+     * @param gracefulCancellationTimeout 协作式取消宽限期
+     * @param maxConcurrentTasks 最大并发执行数
+     * @param submissionQueueCapacity 最大等待队列容量
+     * @param schedulerId 当前调度器实例标识
+     * @param taskExecutor 任务执行器
+     * @param heartbeatExecutor 租约心跳执行器
+     * @param completionListener 释放任务所有权后的完成扩展
+     */
+    AgentTaskScheduler(
+            AgentStateStore stateStore,
+            AgentHarness harness,
+            Clock clock,
+            Duration leaseDuration,
+            Duration gracefulCancellationTimeout,
+            int maxConcurrentTasks,
+            int submissionQueueCapacity,
+            String schedulerId,
+            ExecutorService taskExecutor,
+            ScheduledExecutorService heartbeatExecutor,
+            TaskCompletionListener completionListener
+    ) {
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
         this.harness = Objects.requireNonNull(harness, "harness must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -129,6 +193,10 @@ public final class AgentTaskScheduler implements AutoCloseable {
         this.heartbeatExecutor = Objects.requireNonNull(
                 heartbeatExecutor,
                 "heartbeatExecutor must not be null"
+        );
+        this.completionListener = Objects.requireNonNull(
+                completionListener,
+                "completionListener must not be null"
         );
         if (maxConcurrentTasks < 1 || submissionQueueCapacity < 1) {
             throw new IllegalArgumentException("scheduler capacities must be positive");
@@ -710,7 +778,26 @@ public final class AgentTaskScheduler implements AutoCloseable {
             admissionSlots.release();
 
             if (failure == null) {
-                running.completion.complete(Objects.requireNonNull(result, "result must not be null"));
+                RunTurnResult completedResult = Objects.requireNonNull(
+                        result,
+                        "result must not be null"
+                );
+                // Thread Idle 扩展只能在活动映射、Lease 和容量全部释放后运行，
+                // 否则 Goal continuation 创建的新 Turn 会被旧任务的本地占用误拒绝。
+                if (completedResult.taskStatus() == TaskStatus.COMPLETED) {
+                    try {
+                        completionListener.onTaskCompleted(running.task, completedResult);
+                    } catch (RuntimeException listenerFailure) {
+                        LOGGER.warn(
+                                "infinity.agent.task.completion_listener_failed",
+                                running.task.threadId(),
+                                running.task.turnId(),
+                                running.task.id(),
+                                "errorType=" + listenerFailure.getClass().getSimpleName()
+                        );
+                    }
+                }
+                running.completion.complete(completedResult);
             } else {
                 running.completion.completeExceptionally(failure);
             }

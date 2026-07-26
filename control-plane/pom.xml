@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.infinityagent</groupId>
         <artifactId>infinity-agent-parent</artifactId>
-        <version>0.5.0-SNAPSHOT</version>
+        <version>0.8.0-SNAPSHOT</version>
     </parent>
     <artifactId>control-plane</artifactId>
     <name>Infinity Agent 控制面</name>
@@ -24,7 +24,32 @@
         </dependency>
         <dependency>
             <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-rollout</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>agent-goal</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
             <artifactId>agent-runtime</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>execution-spi</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>policy-engine</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>dev.infinityagent</groupId>
+            <artifactId>tools-execution</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

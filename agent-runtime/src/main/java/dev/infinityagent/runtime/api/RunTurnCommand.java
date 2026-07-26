@@ -1,6 +1,7 @@
 package dev.infinityagent.runtime.api;
 
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
+import dev.infinityagent.domain.turn.TurnInputKind;
 
 import java.util.Objects;
 import java.util.UUID;
@@ -12,6 +13,7 @@ public record RunTurnCommand(
         UUID threadId,
         UUID turnId,
         UUID taskId,
+        TurnInputKind inputKind,
         String userMessage
 ) {
     /**
@@ -27,6 +29,7 @@ public record RunTurnCommand(
         Objects.requireNonNull(threadId, "threadId must not be null");
         Objects.requireNonNull(turnId, "turnId must not be null");
         Objects.requireNonNull(taskId, "taskId must not be null");
+        Objects.requireNonNull(inputKind, "inputKind must not be null");
         // HTTP、SDK 与内部调用都通过同一命令校验输入；null 和纯空白必须得到相同的
         // 稳定错误，不能让某一入口先抛出携带实现细节的 NullPointerException。
         if (userMessage == null || userMessage.isBlank()) {
@@ -44,6 +47,29 @@ public record RunTurnCommand(
      * 创建只指定 Thread 和用户消息的提交命令，由 Runtime 分配 Turn 与 Task 标识。
      */
     public RunTurnCommand(UUID threadId, String userMessage) {
-        this(threadId, UUID.randomUUID(), UUID.randomUUID(), userMessage);
+        this(
+                threadId,
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                TurnInputKind.USER,
+                userMessage
+        );
+    }
+
+    /**
+     * 创建由 Runtime 扩展生成的上下文 Turn，而不是伪造一条用户原始消息。
+     *
+     * @param threadId 目标 Thread
+     * @param contextFragment 以 contextual user fragment 进入模型的内部上下文
+     * @return 带内部来源标记的新 Turn 命令
+     */
+    public static RunTurnCommand internalContext(UUID threadId, String contextFragment) {
+        return new RunTurnCommand(
+                threadId,
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                TurnInputKind.INTERNAL_CONTEXT,
+                contextFragment
+        );
     }
 }

@@ -7,8 +7,8 @@ import java.util.UUID;
  * 表示创建 Active Turn 时，Thread 的唯一活动任务槽位已经被另一任务占用。
  *
  * <p>该异常是存储端口的显式并发裁决，不是数据库异常文本的包装。Submission Loop
- * 只能捕获这一类型并重读活动任务，将竞争失败的 fresh input 尝试转换为 Steer；约束损坏、
- * 连接失败和其他持久化异常必须继续失败，不能被误判为正常并发。</p>
+ * 只能捕获这一类型并转换为“活动 Turn 已存在”的显式冲突；不能自动把 fresh input
+ * 改写为 Steer。约束损坏、连接失败和其他持久化异常必须继续失败。</p>
  */
 public final class ActiveTaskConflictException extends IllegalStateException {
     /** 保持异常在跨进程日志或测试序列化场景中的稳定类型版本。 */

@@ -10,9 +10,13 @@ import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.scheduler.AgentTaskScheduler;
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
 import dev.infinityagent.runtime.harness.RegularSessionTask;
+import dev.infinityagent.runtime.goal.GoalUsageTracker;
+import dev.infinityagent.runtime.scheduler.TaskCompletionListener;
+import dev.infinityagent.runtime.harness.TurnErrorListener;
 import dev.infinityagent.runtime.support.Sleeper;
 import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
+import dev.infinityagent.runtime.tool.ToolAuthorizationRuntime;
 import dev.infinityagent.runtime.tool.ToolRegistry;
 import dev.infinityagent.runtime.step.WorldStateProvider;
 import dev.infinityagent.tool.AgentTool;
@@ -121,6 +125,7 @@ public class AgentRuntimeConfiguration {
      *
      * @param stateStore 状态存储
      * @param worldStateProvider 世界状态提供器
+     * @param authorizationRuntime 工具授权运行时
      * @param toolExecutor 工具执行器
      * @param clock 统一时钟
      * @return 工具调用运行时
@@ -129,10 +134,17 @@ public class AgentRuntimeConfiguration {
     ToolCallRuntime toolCallRuntime(
             AgentStateStore stateStore,
             WorldStateProvider worldStateProvider,
+            ToolAuthorizationRuntime authorizationRuntime,
             ExecutorService toolExecutor,
             Clock clock
     ) {
-        return new ToolCallRuntime(stateStore, worldStateProvider, toolExecutor, clock);
+        return new ToolCallRuntime(
+                stateStore,
+                worldStateProvider,
+                authorizationRuntime,
+                toolExecutor,
+                clock
+        );
     }
 
     /**
@@ -142,6 +154,8 @@ public class AgentRuntimeConfiguration {
      * @param stepContextFactory 步骤上下文工厂
      * @param modelInvocationRuntime 模型调用运行时
      * @param toolCallRuntime 工具调用运行时
+     * @param goalUsageTracker Goal 使用量生命周期扩展
+     * @param turnErrorListener Turn 错误生命周期扩展
      * @param clock 统一时钟
      * @return Agent 生命周期外壳
      */
@@ -152,6 +166,8 @@ public class AgentRuntimeConfiguration {
             ModelInfoCatalog modelInfoCatalog,
             ModelInvocationRuntime modelInvocationRuntime,
             ToolCallRuntime toolCallRuntime,
+            GoalUsageTracker goalUsageTracker,
+            TurnErrorListener turnErrorListener,
             Clock clock
     ) {
         return new AgentHarness(
@@ -160,6 +176,8 @@ public class AgentRuntimeConfiguration {
                 modelInfoCatalog,
                 modelInvocationRuntime,
                 toolCallRuntime,
+                goalUsageTracker,
+                turnErrorListener,
                 clock,
                 List.of(new RegularSessionTask())
         );
@@ -172,6 +190,7 @@ public class AgentRuntimeConfiguration {
      * @param agentHarness Agent 生命周期外壳
      * @param clock 统一时钟
      * @param config Harness 配置
+     * @param completionListener Thread Idle 生命周期扩展
      * @return Agent 任务调度器
      */
     @Bean
@@ -179,9 +198,16 @@ public class AgentRuntimeConfiguration {
             AgentStateStore stateStore,
             AgentHarness agentHarness,
             Clock clock,
-            AgentHarnessConfig config
+            AgentHarnessConfig config,
+            TaskCompletionListener completionListener
     ) {
-        return new AgentTaskScheduler(stateStore, agentHarness, clock, config);
+        return new AgentTaskScheduler(
+                stateStore,
+                agentHarness,
+                clock,
+                config,
+                completionListener
+        );
     }
 
     /**

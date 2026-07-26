@@ -50,6 +50,7 @@ dev.infinityagent.runtime
 ├── config        Runtime 限制和预算
 ├── event         安全事件载荷
 ├── exception     Runtime 稳定异常
+├── goal          Goal 使用量生命周期扩展端口
 ├── harness       SessionTask 生命周期与 Agent Loop
 ├── model         模型调用和 Transcript 映射
 ├── recovery      崩溃恢复和人工对账
@@ -63,20 +64,24 @@ dev.infinityagent.runtime
 
 ## 4. 核心流程
 
-### 4.1 新输入与 Steer
+### 4.1 显式 START 与 STEER
 
 ```text
-submitTurn
+submitTurn(RunTurnCommand)
     ↓
 SessionSubmissionLoop（同一 Thread 串行）
     ↓
 是否存在活动任务？
-    ├── 是：把输入写入该 Task attempt 的持久化收件箱
-    └── 否：在 Active Turn 事务中原子创建 Turn/Task/生命周期事件
-              ├── 成功：STARTED
-              └── 活动槽位并发冲突：重读一次当前活动任务
-                        ├── 条件入队成功：STEERED
-                        └── 任务已变化：保留原冲突失败，不循环投递
+    ├── 是：ActiveTurnExistsException，不改变输入语义
+    └── 否：在 Active Turn 事务中原子创建 Turn/Task/生命周期事件 → STARTED
+
+steerTurn(SteerTurnCommand.expectedTurnId)
+    ↓
+SessionSubmissionLoop（与 START/INTERRUPT 同队列排序）
+    ↓
+当前活动 Turn 是否仍等于 expectedTurnId？
+    ├── 否：SteerTargetMismatchException
+    └── 是：按 task attempt 条件写入持久化 Inbox → STEERED
 ```
 
 `SessionSubmissionLoop` 只在 `processSubmit` / `processInterrupt` 消息边界完成一次
@@ -84,15 +89,16 @@ SessionSubmissionLoop（同一 Thread 串行）
 不能持有或提前完成调用方 Future。这里的 Future 是“提交决策回执”，不是 Agent Task 的
 执行 Future；Task 生命周期由 `AgentTaskScheduler` 的 `TaskHandle` 单独表示。
 
-Runtime 不提供绕过 `SessionSubmissionLoop` 的公开 Steer 写入口。调用方始终使用
-`submitTurn` 提交补充输入，由 Submission Loop 在同一 Thread 内决定启动新 Turn 还是
-写入活动 Task 的持久化收件箱。这样输入与并发中断、任务终结之间只有一条可解释的排序路径。
+`submitTurn` 与 `steerTurn` 是两个显式协议入口，对齐 Codex `turn/start` 与 `turn/steer`。
+Runtime 不做关键词意图识别，也不会因为随机 UUID“查不到”而决定 Steer；`expectedTurnId`
+来自客户端已经观察到的活动 Turn，是防止晚到输入串入新 Turn 的 fencing token。两个入口最终
+进入同一个 Thread Submission Loop，因此与 Interrupt 和终态之间仍只有一条可解释排序路径。
 
 `AgentRuntime.runTurn` 仅供模块测试与嵌入式诊断同步等待本地 Future，不属于生产控制面协议，
 也不能等待其他 Runtime 节点拥有的任务。生产入口只调用 `submitTurn` 并消费持久化回执与事件。
 
-新 Turn 不会在创建 Task 时抢先写入 USER Transcript。第一个模型步骤先固定 World State，
-再在同一事务中按 `CONTEXT → fresh USER` 写入模型历史。并发到达的 pending Steer 在 fresh
+新 Turn 不会在创建 Task 时抢先写入初始 Transcript。第一个模型步骤先固定 World State，
+再在同一事务中按 `CONTEXT → fresh USER/INTERNAL_CONTEXT` 写入模型历史。并发到达的 pending Steer 在 fresh
 input 完成首次采样前保持 `PENDING`；这对应 Codex `can_drain_pending_input` 的顺序语义。
 
 Task 创建阶段也不会预捕获 Workspace Revision。动态世界状态只在实际 Step 开始时捕获一次，
@@ -100,16 +106,12 @@ Task 创建阶段也不会预捕获 Workspace Revision。动态世界状态只�
 只有哈希、工具目录与该 Step 已持久化的 Workspace Revision 全部一致时才允许续接工具批次。
 
 单 JVM 的 Submission Loop 只能串行本节点输入，不能阻止另一 JVM 同时判断“没有活动任务”。
-Store 以 `ActiveTaskConflictException` 显式返回 Active Turn 槽位裁决；失败节点只重读一次并
-调用一次 `tryEnqueueInputForActiveTask`。不得解析数据库异常文本，也不得把连接失败、约束
-损坏或其他持久化异常转换为 Steer。
+Store 以 `ActiveTaskConflictException` 显式返回 Active Turn 槽位裁决；Runtime 重读胜出 Task
+并返回 `ActiveTurnExistsException`，绝不把普通 START 自动改写为 Steer。不得解析数据库异常
+文本，也不得把连接失败、约束损坏或其他持久化异常转换为并发冲突。
 
-相关安全日志事件：
-
-- `infinity.agent.input.start_conflict_resolved`：并发 START 失败输入已转入胜出任务；
-- `infinity.agent.input.start_conflict_unresolved`：胜出任务已结束或再次变化，原冲突继续失败。
-
-日志只包含 submission、Thread、Turn 和 Task 标识及稳定原因码，不记录用户输入正文。
+`infinity.agent.input.steered` 只记录 messageId、Thread、Turn、Task 和本地所有权，不记录
+用户或内部上下文正文。
 
 ### 4.2 普通任务循环
 
@@ -141,12 +143,34 @@ ModelInvocationRuntime 打开 ModelResponseStream
     ↓
 把同一次模型响应的文本、私有状态和全部 Tool Call 作为一个批次持久化
     ↓
-ToolCallRuntime 并行/排他执行
+先把整批 Tool Call 写入 PLANNED 账本
+    ↓
+逐项完成参数级 Policy 与 Approval 恢复
+    ├── 需要审批：Task → WAITING_APPROVAL，本批次尚未创建执行 Future
+    ├── 拒绝：形成模型可见失败结果
+    └── 全部裁决完成：允许项才进入执行边界
+    ↓
+ToolCallRuntime 按并行/排他契约执行允许项
+    ↓
+派发前以 CAS 把 Tool Ledger 从 PLANNED 改为 RUNNING
+    ↓
+AgentTool（本地只读/Runtime 状态）或独立 Worker（文件、进程）执行
     ↓
 按模型原始顺序写 Tool Result
     ↓
 继续采样或终结 Turn
 ```
+
+工具授权采用“整批先裁决、再创建执行 Future”的顺序。如果批次中任一调用需要用户审批，
+Harness 会持久化 `WAITING_APPROVAL` 并退出当前执行，而不会让同一批次中已经通过检查的副作用工具
+抢先运行。批准只改变 Policy 决策，不能扩大 Sandbox、工作区路径或网络能力。恢复时审批请求使用
+Task attempt、Step、Tool Call、参数哈希、Workspace Revision 与权限配置指纹生成稳定标识，防止把旧批准
+复用到参数或执行环境已经变化的新调用。
+
+`RUNNING` 是 Infinity 在 `AgentTool.execute` 前写入的保守派发边界：此时独立 Worker 可能尚未真正收到
+HTTP 请求，但控制面一旦在边界之后失联，就不能证明副作用没有发生，因此恢复时必须按幂等性裁决为
+重放或 `UNKNOWN`。Worker 当前未回传更细的“已接收”持久化确认；这是明确的 Infinity 工程适配边界，
+不能把该状态解释成 Codex 或容器已经实际启动命令。
 
 瞬时 delta 不进入 Transcript，也不能触发工具执行；观察器发生异常时 Runtime 只记录安全事件并
 继续消费供应商流，不把 UI 或诊断故障误判为模型调用失败。采样必须收到一个明确的正常或非正常
@@ -288,6 +312,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 - `infinity.agent.model.stream_observer_failed`：增量观察器失败但采样继续；只记录事件类型、模型重试 attempt 和异常类型，不记录 delta 或响应正文。
 - `infinity.agent.model.stream_close_failed`：SDK 流资源关闭失败；只记录协议和异常类型，不覆盖 sampling 主裁决。
 - `infinity.agent.recovery.model_incompatible`：当前节点模型快照不兼容，恢复器在抢占 Lease 前跳过任务；只记录 attempt 与稳定漂移分类。
+- `infinity.agent.turn.error_listener_failed`：Task/Turn 错误终态已经提交，但可选生命周期扩展失败；只记录错误分类和异常类型。
 
 ## 5. 类说明
 
@@ -296,7 +321,8 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | 类 | 职责 |
 |---|---|
 | `AgentRuntime` | 创建 Thread/Turn/Task，管理 Thread 级 Submission Loop，并提供提交、中断和恢复入口。 |
-| `RunTurnCommand` | 用户提交轮次时使用的命令对象。 |
+| `RunTurnCommand` | 显式 START 命令；区分真实用户输入与 Runtime 内部 continuation 上下文。 |
+| `SteerTurnCommand` | 显式 STEER 命令；用 `expectedTurnId` 和稳定 messageId 绑定目标活动 Turn。 |
 | `RunTurnResult` | 任务完成、失败、中断或对账后的稳定返回对象。 |
 
 ### cancellation
@@ -319,6 +345,9 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | 类 | 职责 |
 |---|---|
 | `FatalToolExecutionException` | 工具破坏 Runtime 不变量，当前任务必须失败。 |
+| `ActiveTurnExistsException` | 普通 START 观察到活动 Turn 时失败关闭，并返回当前 Turn 标识供调用方显式决定是否 Steer。 |
+| `SteerTargetMismatchException` | expectedTurnId 与当前活动 Turn 不一致或已无活动 Turn，拒绝晚到 Steer。 |
+| `ApprovalRequiredException` | 工具批次尚未派发但需要人工决定，Harness 将 Task 持久化为 `WAITING_APPROVAL`。 |
 | `MaximumStepsExceededException` | Agent 超出步骤预算。 |
 | `ModelResponseTerminatedException` | 表示供应商响应以 MAX_OUTPUT 或 FAILED 非正常结束，并携带已完成输出交给 Harness 原子收口。 |
 | `AgentThreadNotFoundException` | Runtime 命令引用不存在的 Thread；由不同宿主映射为各自协议错误。 |
@@ -337,6 +366,14 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `RegularSessionTask` | 按“采样请求、响应分类、批次持久化、工具执行、最终收口”阶段实现模型—工具—观察循环，并处理 fresh input/Steer 顺序、未完成 Step 与 FINAL_READY 恢复。 |
 | `SessionTaskResult` | SessionTask 正常退出时交给 Harness 的 FINAL_READY Step 标识和已持久化最终文本。 |
 | `TaskExecutionContext` | 向 SessionTask 提供存储、步骤工厂、模型运行时、工具运行时和时钟。 |
+| `TurnErrorListener` | 对应 Codex Turn Error 生命周期扩展；只在错误终态持久化后接收安全分类，不能反转 Task/Turn 终态。 |
+| `TurnErrorKind` | 区分明确硬使用额度与其他不可重试或重试耗尽的终止性 Turn 错误。 |
+
+### goal
+
+| 类 | 职责 |
+|---|---|
+| `GoalUsageTracker` | 在模型 sampling 完成后接收 Step、Token 用量和耗时；无 Goal 时为空实现。 |
 
 ### model
 
@@ -353,12 +390,13 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `AgentTaskScheduler` | 有界准入、全局并发限制、任务 Lease、心跳、跨节点中断，以及不依赖 Lease 释放成功的本地资源收口。 |
 | `TaskHandle` | 统一表示本地可等待任务和远端分离任务。 |
 | `ActiveTaskHandle` | 描述 Thread 当前活动 Task、Turn 和句柄。 |
+| `TaskCompletionListener` | Task 成功释放调度资源后通知 Thread Idle 扩展；阶段七 Goal continuation 使用该安全点。 |
 
 ### submission
 
 | 类 | 职责 |
 |---|---|
-| `SessionSubmissionLoop` | 使用单线程队列串行化一个 Thread 的提交和中断；仅在消息边界完成提交决策 Future。 |
+| `SessionSubmissionLoop` | 使用单线程队列串行化一个 Thread 的 START、STEER 和 INTERRUPT；仅在消息边界完成决策 Future。 |
 | `SubmissionDisposition` | 表示输入启动了新任务还是被注入为 Steer。 |
 | `SubmissionReceipt` | 返回 submission、Thread、Turn、Task 和任务句柄。 |
 
@@ -382,6 +420,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | 类 | 职责 |
 |---|---|
 | `ToolCallRuntime` | 工具账本、身份校验、派发边界、超时、中断、终态 CAS 和结果排序。 |
+| `ToolAuthorizationRuntime` | 在整个批次提交 Future 前完成参数级 Policy、Approval 恢复或模型可见拒绝。 |
 | `ToolExecutionGate` | 使用公平读写锁实现并行安全工具共享执行、排他工具全局屏障。 |
 | `ToolRegistry` | 注册工具并生成稳定目录哈希。 |
 | `ToolBatchResult` | 保存按模型调用顺序排列的工具结果。 |
@@ -393,12 +432,13 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 | `TaskRecoveryCoordinator` | 扫描失效 Lease，根据工具幂等性选择重放、中断补偿或人工对账。 |
 | `AgentStateStore` | 定义 Thread、Active Turn、Task attempt、Step、Transcript、Item、Tool Ledger、Lease 和持久化收件箱端口；跨聚合行为只暴露带 attempt fencing 的原子命令。 |
 | `InMemoryAgentStateStore` | 线程安全的内存实现，用于单元测试和确定性场景验收。 |
-| `ActiveTaskCreation` | 原子创建唯一活动 Turn、Task 与初始生命周期 Item 的命令；首条 Context/User Transcript 由真实模型 Step 写入。 |
-| `ActiveTaskConflictException` | 显式表达 Active Turn 槽位已被并发提交占用；只有该裁决允许 Submission Loop 尝试一次 Steer。 |
+| `ActiveTaskCreation` | 原子创建唯一活动 Turn、Task 与初始生命周期 Item 的命令；首条 Context/Initial Input Transcript 由真实模型 Step 写入。 |
+| `ActiveTaskConflictException` | 显式表达 Active Turn 槽位已被并发 START 占用；Runtime 把它映射为 ActiveTurnExists，不自动 Steer。 |
 | `TranscriptWrite` | 在聚合命令中承载一条待追加的模型可见历史，关联标识和 attempt 由外层事务统一提供。 |
 | `ItemWrite` | 在聚合命令中承载一条待追加的生命周期事件，避免调用方混入其他 Task 数据。 |
-| `ModelStepPreparation` | 在模型请求前原子提交 Step、不可变世界状态，以及按 `CONTEXT → USER` 排序的模型历史。 |
+| `ModelStepPreparation` | 在模型请求前原子提交 Step、不可变世界状态，以及按 `CONTEXT → USER/INTERNAL_CONTEXT` 排序的模型历史。 |
 | `ModelOutputBatch` | 在工具派发前原子提交一次已经收到明确 terminal 的有序模型输出命令；该批次化是 Infinity 的恢复适配。 |
+| `ToolObservationBatch` | 在同一存储边界中按模型调用顺序提交整批工具结果并完成对应 Step。 |
 | `ModelResponseFailureFinalization` | 在同一事务中持久化非正常模型响应的已完成输出、关闭 Step 并终结 Task/Turn/Thread。 |
 | `FinalResponseFinalization` | 在同一事务中完成 FINAL_READY Step、推进任务进度并裁决成功终态或继续晚到 Steer。 |
 | `TaskFinalization` | 原子收口 Task、Turn、Thread、终态历史并释放 Active Turn 槽位的命令。 |
@@ -419,7 +459,7 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 7. 任务终态由持久化 CAS 裁决，进程内锁不能替代数据库原子更新。
 8. 中断请求的 `INTERRUPTING` 状态与 `TASK_CANCELLATION_REQUESTED` Item 必须原子提交；
    相同 task attempt 的并发或重复请求只能形成一条审计事实，并优先于晚到的成功或失败结果。
-9. Active Turn 槽位、任务创建与初始生命周期 Item 必须在同一持久化事务中提交；首条模型历史只允许由 `prepareModelStep` 按 `CONTEXT → USER` 顺序写入。
+9. Active Turn 槽位、任务创建与初始生命周期 Item 必须在同一持久化事务中提交；首条模型历史只允许由 `prepareModelStep` 按 `CONTEXT → USER/INTERNAL_CONTEXT` 顺序写入。
 10. Task attempt 是所有异步写入的 fencing token；旧 attempt 的晚到结果必须被拒绝。
     模型供应商重试使用独立的 model attempt，不得改变或替代 Task attempt。
 11. 世界状态快照只允许首次写入或相同内容幂等重放，不允许覆盖既有 Step 事实。
@@ -428,7 +468,8 @@ Lease 只表达执行所有权，不是 Task、Turn 或 Thread 的业务终态�
 14. Harness 强制中断失败时仍必须取消执行 Future；错误通过 completion 暴露并等待持久化恢复裁决。
 15. Turn 创建时把 `ModelInfo` 转成包含可信基础指令但不含 Provider 凭证的 `TaskModelSnapshot` 并随 Task 持久化；恢复节点在认领 Lease 前校验协议、基础指令、四个能力位、Profile 与 Route，采样时从持久化快照重建 `ModelInfo`。基础指令变化稳定分类为 `BASE_INSTRUCTIONS_CHANGED`，API Key 轮换不构成漂移。
 16. `ModelProviderStateOutput` 按模型原始输出顺序追加为 `PROVIDER_STATE` Transcript，`TranscriptMapper` 只重建带完整归属元数据的 `ProviderStateMessage`。
-17. 跨 JVM START 竞争只有一个任务可以占用 Active Turn 槽位；失败方只允许对胜出任务进行一次条件 Steer，其他持久化异常必须失败。
+17. 跨 JVM START 竞争只有一个任务可以占用 Active Turn 槽位；失败方返回明确 ActiveTurnExists，
+    只有调用方随后发出的 expectedTurnId Steer 才允许条件入队，其他持久化异常必须失败。
 18. 模型 delta 只用于观察，不能直接写入 Transcript、创建 Tool Ledger 或触发工具 Handler；只有协议确认完成的输出项才可进入最终批次。
 19. 一次采样必须收到唯一明确 terminal；terminal 前 EOF 不得被当作成功，非正常 terminal 中的工具调用不得执行。
 20. 观察器异常与模型传输异常彼此隔离；观察器失败不得消耗模型重试预算，日志不得包含增量正文。
@@ -456,7 +497,24 @@ repository-tools
 
 首步全量注入，后续步骤根据上一已完成步骤的快照只注入变化分区。进程在模型请求期间崩溃时，恢复器仍能查询该 Step 实际使用的世界状态，判断是否可以续接、重新采样或阻断漂移。
 
-## 8. 构建与测试
+## 8. 阶段七 Goal 生命周期扩展
+
+Runtime 不依赖 `agent-goal`，只暴露两个窄扩展点：
+
+- `GoalUsageTracker` 在一次完整 sampling 后接收 Step fence、Token 用量和耗时；
+- `TurnErrorListener` 在 Task/Turn 错误终态提交后接收 `USAGE_LIMIT_EXCEEDED` 或
+  `TURN_ERROR`。
+
+Control Plane 的 Goal 适配器根据持久化 Step 中的 goalId 更新目标。明确的硬额度错误停止为
+`USAGE_LIMITED`；普通 429 仍先重试，重试耗尽或其他终止错误停止为 `BLOCKED`。用户中断、审批
+等待和人工对账不是 Turn Error，不通过该 Hook 猜测 Goal 状态。生命周期监听器失败不能回滚已提交
+Task/Turn 终态，只记录安全日志。
+
+Goal continuation 通过 `TaskCompletionListener` 在调度器已经释放 Lease、本地活动映射和并发槽位后
+触发，并重新进入正常 START/Submission/Harness 路径。它不是在 SessionTask 内递归调用模型，也不
+绕过 Active Turn 条件写。
+
+## 9. 构建与测试
 
 测试类路径使用 Logback 作为 SLF4J 后端，确保调度、中断和恢复场景实际经过与生产控制面相同的日志门面；测试配置仍不得输出 Prompt、工具参数或工具原始结果。
 

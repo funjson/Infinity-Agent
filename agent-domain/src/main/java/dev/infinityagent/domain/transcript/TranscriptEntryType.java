@@ -13,6 +13,12 @@ public enum TranscriptEntryType {
      * 也不能被提升为 Developer 权限；该区分对应 Codex 的 contextual user fragment。</p>
      */
     CONTEXT,
+    /**
+     * 带 Runtime 来源标识的内部上下文片段。
+     *
+     * <p>它在模型协议中仍采用用户角色，但审计和回放不能把它归因于用户原始输入。</p>
+     */
+    INTERNAL_CONTEXT,
     /** 用户原始输入或安全边界上的 Steer 输入。 */
     USER,
     /** 模型返回的普通文本。 */

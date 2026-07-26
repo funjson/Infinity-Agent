@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.infinityagent</groupId>
         <artifactId>infinity-agent-parent</artifactId>
-        <version>0.5.0-SNAPSHOT</version>
+        <version>0.8.0-SNAPSHOT</version>
     </parent>
     <artifactId>infinity-common-logging</artifactId>
     <name>Infinity Agent 通用日志</name>

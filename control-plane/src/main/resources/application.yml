@@ -43,6 +43,36 @@ infinity:
       max-concurrent-tasks: ${INFINITY_AGENT_MAX_CONCURRENT_TASKS:8}
       submission-queue-capacity: ${INFINITY_AGENT_SUBMISSION_QUEUE_CAPACITY:512}
 
+    # 写工具默认不注册。启用时 Control Plane 只调用独立 Worker，绝不在本进程运行模型命令。
+    execution:
+      approval-mode: ${INFINITY_AGENT_APPROVAL_MODE:ON_REQUEST}
+      worker:
+        enabled: ${INFINITY_WORKER_ENABLED:false}
+        base-uri: ${INFINITY_WORKER_BASE_URI:http://127.0.0.1:8091}
+        authentication-token: ${INFINITY_WORKER_TOKEN:}
+        connect-timeout: ${INFINITY_WORKER_CONNECT_TIMEOUT:5s}
+        request-timeout: ${INFINITY_WORKER_REQUEST_TIMEOUT:15s}
+        poll-interval: ${INFINITY_WORKER_POLL_INTERVAL:100ms}
+        maximum-response-bytes: ${INFINITY_WORKER_MAXIMUM_RESPONSE_BYTES:16777216}
+      process-profile-id: workspace-write
+      patch-profile-id: workspace-write
+      sandbox-profiles:
+        workspace-write:
+          # 必须使用 repo@sha256:... 或 sha256:...，禁止可变 tag。
+          container-image: ${INFINITY_WORKER_SANDBOX_IMAGE:}
+          run-as-user-id: ${INFINITY_WORKER_SANDBOX_UID:1000}
+          run-as-group-id: ${INFINITY_WORKER_SANDBOX_GID:1000}
+          workspace-writable: true
+          root-filesystem-read-only: true
+          network-policy: NONE
+          pid-limit: 256
+          memory-bytes: 1073741824
+          cpu-limit: 2.0
+          temporary-storage-bytes: 268435456
+          maximum-input-bytes: 1048576
+          maximum-output-bytes: 1048576
+          allowed-environment-variables: []
+
     # 模型供应商默认全部关闭；只有显式启用的供应商才会创建 SDK 客户端。
     models:
       providers:

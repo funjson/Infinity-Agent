@@ -63,7 +63,7 @@ public class ThreadController {
     }
 
     /**
-     * 向指定 Thread 提交用户输入；活动任务存在时可能转化为 Steer。
+     * 向指定 Thread 提交用户输入并启动新的 Turn。
      */
     @PostMapping("/{threadId}/turns")
     @ResponseStatus(HttpStatus.ACCEPTED)
@@ -72,6 +72,24 @@ public class ThreadController {
             @Valid @RequestBody RunTurnRequest request
     ) {
         return SubmissionResponse.from(facade.submitTurn(threadId, request.message()));
+    }
+
+    /**
+     * 向指定的活动 Turn 显式追加 Steer 输入。
+     */
+    @PostMapping("/{threadId}/turns/{expectedTurnId}/steer")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public SubmissionResponse steerTurn(
+            @PathVariable UUID threadId,
+            @PathVariable UUID expectedTurnId,
+            @Valid @RequestBody SteerTurnRequest request
+    ) {
+        return SubmissionResponse.from(facade.steerTurn(
+                threadId,
+                expectedTurnId,
+                request.messageId(),
+                request.message()
+        ));
     }
 
     /**
@@ -88,6 +106,11 @@ public class ThreadController {
      * 描述提交给 Agent Thread 的原始用户消息；正文限制由统一 {@code RunTurnCommand} 校验。
      */
     public record RunTurnRequest(String message) {
+    }
+    /**
+     * 描述显式 Steer 输入及可选客户端幂等消息标识。
+     */
+    public record SteerTurnRequest(UUID messageId, String message) {
     }
     /**
      * 描述一次输入提交对应的会话、轮次、任务和 START 或 STEER 处理方式。

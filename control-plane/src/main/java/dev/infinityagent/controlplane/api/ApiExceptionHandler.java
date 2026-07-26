@@ -6,6 +6,8 @@ import dev.infinityagent.logging.AgentLogContext;
 import dev.infinityagent.logging.InfinityLogger;
 import dev.infinityagent.runtime.exception.UserInputRejectedException;
 import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
+import dev.infinityagent.runtime.exception.ActiveTurnExistsException;
+import dev.infinityagent.runtime.exception.SteerTargetMismatchException;
 import dev.infinityagent.workspace.path.WorkspaceAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -162,6 +164,41 @@ public class ApiExceptionHandler {
                 "capacityAvailable=false"
         );
         return error("AGENT_CAPACITY_EXHAUSTED", "Agent 当前容量已满，请稍后重试");
+    }
+
+    /**
+     * 将新 Turn 与活动 Turn 冲突转换为显式 409，不自动改变为 Steer。
+     *
+     * @param exception 活动 Turn 冲突
+     * @return 指引调用方改用显式 Steer 的安全错误
+     */
+    @ExceptionHandler(ActiveTurnExistsException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    Map<String, Object> handleActiveTurnExists(ActiveTurnExistsException exception) {
+        return Map.of(
+                "code", "ACTIVE_TURN_EXISTS",
+                "message", "Thread 已存在活动 Turn，请使用显式 Steer 接口",
+                "active_turn_id", exception.activeTurnId()
+        );
+    }
+
+    /**
+     * 将 Steer expected Turn fencing 失败转换为稳定 409。
+     *
+     * @param exception Steer 目标变化异常
+     * @return 不会把输入投递到其他 Turn 的冲突响应
+     */
+    @ExceptionHandler(SteerTargetMismatchException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    Map<String, Object> handleSteerTargetMismatch(SteerTargetMismatchException exception) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("code", "STEER_TARGET_MISMATCH");
+        payload.put("message", "预期 Turn 已不再活动，Steer 未被接纳");
+        payload.put("expected_turn_id", exception.expectedTurnId());
+        if (exception.actualTurnId() != null) {
+            payload.put("actual_turn_id", exception.actualTurnId());
+        }
+        return Map.copyOf(payload);
     }
 
     /**

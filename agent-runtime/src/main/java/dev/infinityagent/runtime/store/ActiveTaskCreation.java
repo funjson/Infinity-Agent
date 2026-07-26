@@ -1,6 +1,7 @@
 package dev.infinityagent.runtime.store;
 
 import dev.infinityagent.domain.task.AgentTask;
+import dev.infinityagent.domain.turn.TurnInputKind;
 import java.time.Instant;
 import java.util.Objects;
 
@@ -14,6 +15,7 @@ import java.util.Objects;
  */
 public record ActiveTaskCreation(
         AgentTask task,
+        TurnInputKind inputKind,
         String userInput,
         ItemWrite userMessageItem,
         ItemWrite taskQueuedItem,
@@ -22,10 +24,37 @@ public record ActiveTaskCreation(
     /** 校验活动任务分配命令的完整性。 */
     public ActiveTaskCreation {
         Objects.requireNonNull(task, "task must not be null");
+        Objects.requireNonNull(inputKind, "inputKind must not be null");
         userInput = requireText(userInput, "userInput");
         Objects.requireNonNull(userMessageItem, "userMessageItem must not be null");
         Objects.requireNonNull(taskQueuedItem, "taskQueuedItem must not be null");
         Objects.requireNonNull(createdAt, "createdAt must not be null");
+    }
+
+    /**
+     * 创建显式用户输入的兼容命令；公开提交和既有测试默认使用该来源。
+     *
+     * @param task 新任务
+     * @param userInput 用户原始输入
+     * @param userMessageItem 用户消息生命周期事件
+     * @param taskQueuedItem 任务排队生命周期事件
+     * @param createdAt 创建时间
+     */
+    public ActiveTaskCreation(
+            AgentTask task,
+            String userInput,
+            ItemWrite userMessageItem,
+            ItemWrite taskQueuedItem,
+            Instant createdAt
+    ) {
+        this(
+                task,
+                TurnInputKind.USER,
+                userInput,
+                userMessageItem,
+                taskQueuedItem,
+                createdAt
+        );
     }
 
     /** 校验文本非空，并保留用户输入原始空白以外的正文。 */

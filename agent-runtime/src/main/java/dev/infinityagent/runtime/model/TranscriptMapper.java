@@ -37,7 +37,7 @@ public final class TranscriptMapper {
             case DEVELOPER -> new DeveloperModelMessage(entry.content());
             // Codex 将 AGENTS、World State 和 Turn Aborted 等运行时片段作为 contextual user
             // 交给模型，而不是提升为 Developer 指令。Provider 层只需要看到用户角色。
-            case CONTEXT -> new UserModelMessage(entry.content());
+            case CONTEXT, INTERNAL_CONTEXT -> new UserModelMessage(entry.content());
             case USER -> new UserModelMessage(entry.content());
             case ASSISTANT_TEXT -> new AssistantTextMessage(entry.content());
             case ASSISTANT_TOOL_CALL -> new AssistantToolCallMessage(

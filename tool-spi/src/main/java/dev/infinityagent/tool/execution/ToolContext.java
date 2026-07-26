@@ -15,26 +15,26 @@ public record ToolContext(
         UUID stepId,
         String snapshotFingerprint,
         String workspaceRevision,
-        int executionAttempt,
+        int taskAttempt,
         CancellationSignal cancellationSignal
 ) {
     /**
-     * 校验工具执行关联标识、步骤快照、工作区版本、执行次数和取消信号。
+     * 校验工具执行关联标识、步骤快照、工作区版本、Task attempt 和取消信号。
      */
     public ToolContext {
-        Objects.requireNonNull(threadId, "threadId must not be null");
-        Objects.requireNonNull(turnId, "turnId must not be null");
-        Objects.requireNonNull(taskId, "taskId must not be null");
-        Objects.requireNonNull(stepId, "stepId must not be null");
+        Objects.requireNonNull(threadId, "threadId 不能为空");
+        Objects.requireNonNull(turnId, "turnId 不能为空");
+        Objects.requireNonNull(taskId, "taskId 不能为空");
+        Objects.requireNonNull(stepId, "stepId 不能为空");
         snapshotFingerprint = requireText(snapshotFingerprint, "snapshotFingerprint");
         workspaceRevision = requireText(workspaceRevision, "workspaceRevision");
-        Objects.requireNonNull(cancellationSignal, "cancellationSignal must not be null");
-        if (executionAttempt < 1) {
-            throw new IllegalArgumentException("executionAttempt must be positive");
+        Objects.requireNonNull(cancellationSignal, "cancellationSignal 不能为空");
+        if (taskAttempt < 1) {
+            throw new IllegalArgumentException("taskAttempt 必须为正数");
         }
     }
 
-        /**
+    /**
      * 创建用于直接单元测试的最小工具上下文，并生成临时任务和步骤标识。
      */
     public ToolContext(UUID threadId, UUID turnId) {
@@ -54,10 +54,10 @@ public record ToolContext(
      * 校验文本参数非空且去除首尾空白，校验失败时使用字段名称构造稳定异常。
      */
     private static String requireText(String value, String field) {
-        Objects.requireNonNull(value, field + " must not be null");
+        Objects.requireNonNull(value, field + " 不能为空");
         String normalized = value.trim();
         if (normalized.isEmpty()) {
-            throw new IllegalArgumentException(field + " must not be blank");
+            throw new IllegalArgumentException(field + " 不能为空白");
         }
         return normalized;
     }

@@ -14,6 +14,7 @@ import dev.infinityagent.runtime.api.AgentRuntime;
 import dev.infinityagent.runtime.exception.AgentThreadNotFoundException;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.api.RunTurnCommand;
+import dev.infinityagent.runtime.api.SteerTurnCommand;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import dev.infinityagent.runtime.scheduler.TaskHandle;
 import org.springframework.stereotype.Service;
@@ -123,11 +124,11 @@ public class AgentFacade {
         return stateStore.listItems(threadId);
     }
     /**
-     * 向指定 Thread 提交用户输入；活动任务存在时可能转化为 Steer。
+     * 向指定 Thread 提交用户输入并启动新的 Turn。
      *
      * @param threadId 目标 Thread 标识
      * @param message 保持原始空白的用户输入
-     * @return STARTED 或 STEERED 的异步提交回执
+     * @return STARTED 异步提交回执
      */
     public SubmissionReceipt submitTurn(UUID threadId, String message) {
         // Start 与 Steer 必须共享同一个 RunTurnCommand 输入边界；先构造命令可以确保
@@ -136,6 +137,30 @@ public class AgentFacade {
         // Thread 存在性由 Runtime 命令边界统一校验。Facade 不再先查询一次，避免正常
         // 提交在进入 Submission Loop 前产生两次相同读取，也避免两个边界给出不同错误。
         return agentRuntime.submitTurn(command);
+    }
+
+    /**
+     * 向调用方预期的活动 Turn 显式追加 Steer 输入。
+     *
+     * @param threadId 目标 Thread
+     * @param expectedTurnId 调用方观察到的活动 Turn
+     * @param messageId 可选客户端幂等消息标识
+     * @param message 用户输入
+     * @return STEERED 提交回执
+     */
+    public SubmissionReceipt steerTurn(
+            UUID threadId,
+            UUID expectedTurnId,
+            UUID messageId,
+            String message
+    ) {
+        SteerTurnCommand command = new SteerTurnCommand(
+                threadId,
+                expectedTurnId,
+                messageId == null ? UUID.randomUUID() : messageId,
+                message
+        );
+        return agentRuntime.steerTurn(command);
     }
     /**
      * 请求中断指定 Agent 任务。

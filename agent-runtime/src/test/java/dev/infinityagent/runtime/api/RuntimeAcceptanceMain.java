@@ -27,6 +27,7 @@ import dev.infinityagent.runtime.submission.SubmissionDisposition;
 import dev.infinityagent.runtime.submission.SubmissionReceipt;
 import dev.infinityagent.runtime.support.Hashing;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
+import dev.infinityagent.runtime.tool.ToolAuthorizationRuntime;
 import dev.infinityagent.runtime.tool.ToolRegistry;
 import dev.infinityagent.domain.transcript.AgentItemType;
 import dev.infinityagent.domain.task.AgentStep;
@@ -1714,6 +1715,7 @@ public final class RuntimeAcceptanceMain {
             ToolCallRuntime toolRuntime = new ToolCallRuntime(
                     store,
                     worldStateProvider,
+                    ToolAuthorizationRuntime.trustCatalogForTests(),
                     toolExecutor,
                     CLOCK
             );

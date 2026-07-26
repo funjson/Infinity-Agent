@@ -81,10 +81,10 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /**
-     * 向指定 Thread 提交用户输入；活动任务存在时可能转化为 Steer。
+     * 向指定 Thread 提交用户输入并启动新的 Turn。
      *
      * @param command 包含稳定 Turn、Task 和用户消息标识的提交命令
-     * @return 启动或 Steer 后的提交回执
+     * @return 新 Turn 的提交回执
      */
     public SubmissionReceipt submitTurn(RunTurnCommand command) {
         Objects.requireNonNull(command, "command must not be null");
@@ -94,23 +94,32 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /**
+     * 向指定活动 Turn 显式追加 Steer 输入。
+     *
+     * <p>该入口要求调用方提供 {@code expectedTurnId}，与 Codex 公开的 turn/steer
+     * fencing 语义一致。目标 Turn 已结束或发生变化时请求直接失败，不会漂移到后续 Turn。</p>
+     *
+     * @param command 带 expected Turn 的 Steer 命令
+     * @return 已写入持久化 Inbox 的 Steer 回执
+     */
+    public SubmissionReceipt steerTurn(SteerTurnCommand command) {
+        Objects.requireNonNull(command, "command must not be null");
+        ensureOpen();
+        requireThread(command.threadId());
+        return submissionLoop(command.threadId()).steer(command);
+    }
+
+    /**
      * 同步提交并等待一个 Agent Turn 到达持久化终态，仅供模块测试和嵌入式诊断使用。
      *
-     * <p>当提交被 Steer 到其他节点持有的任务时，本节点没有本地 Future 可等待，
-     * 因而要求调用方改用异步提交并消费持久化事件。生产控制面不暴露该阻塞入口；
-     * 对外协议只接受异步 {@link #submitTurn(RunTurnCommand)} 并返回持久化回执。</p>
+     * <p>生产控制面不暴露该阻塞入口；对外协议只接受异步
+     * {@link #submitTurn(RunTurnCommand)} 并返回持久化回执。</p>
      *
      * @param command 轮次提交命令
      * @return 任务终态结果
      */
     public RunTurnResult runTurn(RunTurnCommand command) {
         SubmissionReceipt receipt = submitTurn(command);
-        if (!receipt.taskHandle().isLocal()) {
-            throw new IllegalStateException(
-                    "Turn was steered to a task owned by another Infinity Agent runtime instance; "
-                            + "use submitTurn and consume durable events instead: " + receipt.taskId()
-            );
-        }
         try {
             return receipt.taskHandle().completion().get();
         } catch (InterruptedException interrupted) {
@@ -135,6 +144,29 @@ public final class AgentRuntime implements AutoCloseable {
     public boolean interruptTask(UUID taskId) {
         ensureOpen();
         return scheduler.interrupt(taskId, TaskAbortReason.USER_INTERRUPTED);
+    }
+
+    /**
+     * 重新调度已经由外部持久化事件推进回 {@link TaskStatus#QUEUED} 的任务。
+     *
+     * <p>该入口用于审批决定等“不阻塞等待”的恢复路径。审批存储先在事务中写入决定并
+     * 把同一 Task Attempt 恢复为 QUEUED，控制面随后调用本方法申请本地执行槽位。
+     * Runtime 不在这里修改业务状态，避免数据库决定与 JVM 调度之间形成双重事实源。</p>
+     *
+     * @param taskId 已恢复为可调度状态的任务标识
+     * @return 本地或分离的任务句柄
+     */
+    public TaskHandle resumeTask(UUID taskId) {
+        Objects.requireNonNull(taskId, "taskId must not be null");
+        ensureOpen();
+        AgentTask task = stateStore.findTask(taskId)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown task: " + taskId));
+        if (task.status() != TaskStatus.QUEUED && task.status() != TaskStatus.RECOVERING) {
+            throw new IllegalStateException(
+                    "Task is not resumable from status " + task.status() + ": " + taskId
+            );
+        }
+        return scheduler.submit(taskId);
     }
     /**
      * 请求中断指定 Thread 当前的活动任务。
@@ -214,9 +246,13 @@ public final class AgentRuntime implements AutoCloseable {
         // Thread 并写入 active_task_id 来裁决。
         return stateStore.createActiveTask(new ActiveTaskCreation(
                 task,
+                command.inputKind(),
                 command.userMessage(),
                 new ItemWrite(
-                        UUID.randomUUID(), AgentItemType.USER_MESSAGE,
+                        UUID.randomUUID(),
+                        command.inputKind() == dev.infinityagent.domain.turn.TurnInputKind.USER
+                                ? AgentItemType.USER_MESSAGE
+                                : AgentItemType.INTERNAL_CONTEXT_ADDED,
                         EventPayloads.text("messageId", command.turnId().toString()), now
                 ),
                 new ItemWrite(

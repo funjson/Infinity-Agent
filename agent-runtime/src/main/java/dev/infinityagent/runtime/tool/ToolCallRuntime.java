@@ -53,6 +53,7 @@ public final class ToolCallRuntime {
 
     private final AgentStateStore stateStore;
     private final WorldStateProvider worldStateProvider;
+    private final ToolAuthorizationRuntime authorizationRuntime;
     private final ExecutorService executor;
     private final Clock clock;
     /**
@@ -61,6 +62,7 @@ public final class ToolCallRuntime {
     public ToolCallRuntime(
             AgentStateStore stateStore,
             WorldStateProvider worldStateProvider,
+            ToolAuthorizationRuntime authorizationRuntime,
             ExecutorService executor,
             Clock clock
     ) {
@@ -68,6 +70,10 @@ public final class ToolCallRuntime {
         this.worldStateProvider = Objects.requireNonNull(
                 worldStateProvider,
                 "worldStateProvider must not be null"
+        );
+        this.authorizationRuntime = Objects.requireNonNull(
+                authorizationRuntime,
+                "authorizationRuntime must not be null"
         );
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -102,13 +108,17 @@ public final class ToolCallRuntime {
                 step.worldState().workspaceRevision()
         );
         List<InvocationFuture> invocations = new ArrayList<>(calls.size());
+        for (int index = 0; index < calls.size(); index++) {
+            invocations.add(null);
+        }
+        List<PreparedInvocation> preparedInvocations = new ArrayList<>(calls.size());
 
         for (int index = 0; index < calls.size(); index++) {
             cancellationSignal.throwIfCancellationRequested();
             ModelToolCallOutput call = calls.get(index);
             AgentTool tool = step.toolCatalog().find(call.toolName()).orElse(null);
             if (tool == null) {
-                invocations.add(completedFuture(ToolResult.modelVisibleFailure(
+                invocations.set(index, completedFuture(ToolResult.modelVisibleFailure(
                         call.callId(),
                         "UNSUPPORTED_TOOL",
                         "Tool is not present in the step catalog: " + call.toolName()
@@ -118,23 +128,76 @@ public final class ToolCallRuntime {
 
             ToolDefinition definition = tool.definition();
             ToolExecutionRecord execution = prepareExecution(step, call, definition, index);
+            ToolResult replay = terminalResult(execution, definition);
+            if (replay != null) {
+                invocations.set(index, completedFuture(replay));
+                continue;
+            }
+
+            ToolContext authorizationContext = new ToolContext(
+                    step.turn().threadId(),
+                    step.turn().turnId(),
+                    step.turn().taskId(),
+                    step.stepId(),
+                    step.fingerprint(),
+                    step.worldState().workspaceRevision(),
+                    execution.attempt(),
+                    cancellationSignal
+            );
+            ToolResult denied = authorizationRuntime.authorize(
+                    tool,
+                    new ToolCall(call.callId(), call.toolName(), call.argumentsJson()),
+                    authorizationContext,
+                    step.taskAttempt()
+            ).orElse(null);
+            if (denied != null) {
+                // Policy 拒绝发生在 PLANNED 派发边界之前，因此可以确定工具没有执行。
+                // 将拒绝写为模型可见 FAILED 结果，后续恢复只会重放该事实。
+                persistTerminal(
+                        execution,
+                        Set.of(ToolExecutionStatus.PLANNED),
+                        denied,
+                        ToolExecutionStatus.FAILED
+                );
+                invocations.set(index, completedFuture(resolvedResult(
+                        execution.taskId(),
+                        execution.callId(),
+                        definition,
+                        denied
+                )));
+                continue;
+            }
+
             InvocationTiming timing = new InvocationTiming();
-            Future<ToolResult> future = executor.submit(() -> executeOne(
-                    step,
+            preparedInvocations.add(new PreparedInvocation(
+                    index,
                     call,
                     tool,
                     execution,
+                    definition,
+                    timing
+            ));
+        }
+
+        // 整批授权全部完成后才提交任何 Future。若其中一个调用需要人工审批，
+        // ApprovalRequiredException 会在这里之前退出，兄弟工具不会抢先产生副作用。
+        for (PreparedInvocation prepared : preparedInvocations) {
+            Future<ToolResult> future = executor.submit(() -> executeOne(
+                    step,
+                    prepared.call(),
+                    prepared.tool(),
+                    prepared.execution(),
                     gate,
                     expectedWorkspaceRevision,
-                    timing,
+                    prepared.timing(),
                     cancellationSignal,
                     step.turn().parallelToolCalls()
             ));
-            invocations.add(runningFuture(
+            invocations.set(prepared.index(), runningFuture(
                     future,
-                    execution,
-                    definition,
-                    timing
+                    prepared.execution(),
+                    prepared.definition(),
+                    prepared.timing()
             ));
         }
 
@@ -814,6 +877,22 @@ public final class ToolCallRuntime {
             }
             return timeout.toNanos() - (System.nanoTime() - started);
         }
+    }
+
+    /**
+     * 保存完成动态授权、但尚未提交执行器的工具调用。
+     *
+     * <p>整批调用都形成该对象后才创建 Future，确保任一 ASK 决定都能在零派发状态下
+     * 挂起整个 Task。</p>
+     */
+    private record PreparedInvocation(
+            int index,
+            ModelToolCallOutput call,
+            AgentTool tool,
+            ToolExecutionRecord execution,
+            ToolDefinition definition,
+            InvocationTiming timing
+    ) {
     }
 
     /**

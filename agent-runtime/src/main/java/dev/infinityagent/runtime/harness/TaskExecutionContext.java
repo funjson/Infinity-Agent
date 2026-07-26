@@ -1,6 +1,7 @@
 package dev.infinityagent.runtime.harness;
 
 import dev.infinityagent.runtime.model.ModelInvocationRuntime;
+import dev.infinityagent.runtime.goal.GoalUsageTracker;
 import dev.infinityagent.runtime.model.TurnModelSnapshotResolver;
 import dev.infinityagent.runtime.step.StepContextFactory;
 import dev.infinityagent.runtime.store.AgentStateStore;
@@ -19,6 +20,7 @@ public record TaskExecutionContext(
         TurnModelSnapshotResolver modelSnapshotResolver,
         ModelInvocationRuntime modelRuntime,
         ToolCallRuntime toolRuntime,
+        GoalUsageTracker goalUsageTracker,
         Clock clock
 ) {
     /**
@@ -31,6 +33,7 @@ public record TaskExecutionContext(
         Objects.requireNonNull(modelSnapshotResolver, "modelSnapshotResolver must not be null");
         Objects.requireNonNull(modelRuntime, "modelRuntime must not be null");
         Objects.requireNonNull(toolRuntime, "toolRuntime must not be null");
+        Objects.requireNonNull(goalUsageTracker, "goalUsageTracker must not be null");
         Objects.requireNonNull(clock, "clock must not be null");
     }
 }

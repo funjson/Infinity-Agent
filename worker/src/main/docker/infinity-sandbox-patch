@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# 该脚本由可信镜像构建过程写入固定位置，不接收模型命令或路径参数。
+exec java \
+  -Dloader.main=dev.infinityagent.sandbox.docker.entrypoint.SandboxPatchEntrypoint \
+  -cp /opt/infinity/worker.jar \
+  org.springframework.boot.loader.launch.PropertiesLauncher

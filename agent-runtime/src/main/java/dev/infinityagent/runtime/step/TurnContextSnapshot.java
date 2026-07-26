@@ -2,6 +2,7 @@ package dev.infinityagent.runtime.step;
 
 import dev.infinityagent.domain.task.AgentTask;
 import dev.infinityagent.domain.turn.AgentTurn;
+import dev.infinityagent.domain.turn.TurnInputKind;
 import dev.infinityagent.domain.model.ModelRef;
 import dev.infinityagent.domain.thread.AgentThread;
 import dev.infinityagent.domain.workspace.WorkspaceRef;
@@ -25,6 +26,7 @@ public record TurnContextSnapshot(
         int maxOutputTokens,
         boolean parallelToolCalls,
         String configurationFingerprint,
+        TurnInputKind initialInputKind,
         String originalUserInput
 ) {
     /**
@@ -47,6 +49,7 @@ public record TurnContextSnapshot(
         }
         Objects.requireNonNull(workspaceRef, "workspaceRef 不能为空");
         configurationFingerprint = requireText(configurationFingerprint, "configurationFingerprint");
+        Objects.requireNonNull(initialInputKind, "initialInputKind 不能为空");
         Objects.requireNonNull(originalUserInput, "originalUserInput 不能为空");
         if (maxSteps < 1 || maxOutputTokens < 1) {
             throw new IllegalArgumentException("Turn 限制必须为正数");
@@ -79,6 +82,7 @@ public record TurnContextSnapshot(
                 task.maxOutputTokens(),
                 task.parallelToolCalls(),
                 task.configurationFingerprint(),
+                turn.inputKind(),
                 turn.userInput()
         );
     }

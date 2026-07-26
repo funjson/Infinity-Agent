@@ -1,5 +1,6 @@
 package dev.infinityagent.domain.task;
 
+import dev.infinityagent.domain.turn.TurnInputKind;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -18,6 +19,7 @@ public record QueuedInput(
         UUID targetTurnId,
         UUID targetTaskId,
         int taskAttempt,
+        TurnInputKind inputKind,
         String content,
         boolean triggerTurn,
         InputStatus status,
@@ -33,6 +35,7 @@ public record QueuedInput(
         Objects.requireNonNull(threadId, "threadId must not be null");
         Objects.requireNonNull(targetTurnId, "targetTurnId must not be null");
         Objects.requireNonNull(targetTaskId, "targetTaskId must not be null");
+        Objects.requireNonNull(inputKind, "inputKind must not be null");
         content = requireText(content, "content");
         Objects.requireNonNull(status, "status must not be null");
         Objects.requireNonNull(createdAt, "createdAt must not be null");

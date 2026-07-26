@@ -1,6 +1,8 @@
 package dev.infinityagent.controlplane.config;
 
 import dev.infinityagent.controlplane.context.RepositoryWorldStateProvider;
+import dev.infinityagent.controlplane.goal.GoalWorldStateProvider;
+import dev.infinityagent.goal.service.GoalService;
 import dev.infinityagent.controlplane.workspace.StoreBackedThreadWorkspaceResolver;
 import dev.infinityagent.controlplane.workspace.WorkspaceBindingService;
 import dev.infinityagent.runtime.step.WorldStateProvider;
@@ -172,13 +174,19 @@ public class WorkspaceConfiguration {
      *
      * @param workspaceResolver Thread 工作区解析器
      * @param contextService 仓库上下文服务
+     * @param goalService Goal 查询服务
      * @return 世界状态提供器
      */
     @Bean
     WorldStateProvider worldStateProvider(
             ThreadWorkspaceResolver workspaceResolver,
-            RepositoryContextService contextService
+            RepositoryContextService contextService,
+            GoalService goalService
     ) {
-        return new RepositoryWorldStateProvider(workspaceResolver, contextService);
+        WorldStateProvider repository = new RepositoryWorldStateProvider(
+                workspaceResolver,
+                contextService
+        );
+        return new GoalWorldStateProvider(repository, goalService);
     }
 }

@@ -13,6 +13,7 @@ public record AgentTurn(
         UUID threadId,
         long sequence,
         TurnStatus status,
+        TurnInputKind inputKind,
         String userInput,
         Instant createdAt,
         Instant updatedAt
@@ -24,6 +25,7 @@ public record AgentTurn(
         Objects.requireNonNull(id, "id must not be null");
         Objects.requireNonNull(threadId, "threadId must not be null");
         Objects.requireNonNull(status, "status must not be null");
+        Objects.requireNonNull(inputKind, "inputKind must not be null");
         Objects.requireNonNull(userInput, "userInput must not be null");
         Objects.requireNonNull(createdAt, "createdAt must not be null");
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");

@@ -25,6 +25,7 @@ import dev.infinityagent.runtime.step.WorldStateProvider;
 import dev.infinityagent.runtime.store.AgentStateStore;
 import dev.infinityagent.runtime.store.InMemoryAgentStateStore;
 import dev.infinityagent.runtime.tool.ToolCallRuntime;
+import dev.infinityagent.runtime.tool.ToolAuthorizationRuntime;
 import dev.infinityagent.runtime.tool.ToolRegistry;
 import org.junit.jupiter.api.Test;
 
@@ -368,6 +369,7 @@ final class AgentTaskSchedulerReliabilityTest {
             ToolCallRuntime toolRuntime = new ToolCallRuntime(
                     store,
                     worldState,
+                    ToolAuthorizationRuntime.trustCatalogForTests(),
                     toolExecutor,
                     CLOCK
             );

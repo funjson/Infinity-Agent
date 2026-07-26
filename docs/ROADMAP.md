@@ -129,7 +129,7 @@ Input Queue Safe Point
 - Context Snapshot 可重放；
 - Workspace 变化产生可解释的 Context Diff。
 
-## 阶段 4.2：真实流式模型协议（当前工作分支，代码完成待验收）
+## 阶段 4.2：真实流式模型协议（实现基线已形成）
 
 ### Codex 对齐目标
 
@@ -170,7 +170,7 @@ MySQL 崩溃恢复使用同一提交规则，目前缓存完成项直到 samplin
 
 本阶段详细映射与用例见 `S4-2-CODEX-STREAMING-MAPPING.md` 和 `S4-2-ACCEPTANCE.md`。
 
-## 阶段 5：受控修改与 Docker Execution Harness
+## 阶段 5：受控修改与 Docker Execution Harness（实现完成，待真实环境验收）
 
 ### Codex 对齐目标
 
@@ -183,27 +183,39 @@ Sandbox Policy
 Turn Diff Tracker
 ```
 
-### 范围
+### 已实现范围
 
-- `apply_patch/exec_process/run_tests/run_build`；
-- 独立 Worker；
-- Docker Sandbox；
-- CPU、内存、PID、输出和超时限制；
-- Policy Engine 和 Approval；
-- 进程组取消；
-- Git Diff Tracker。
+- `apply_patch` 与结构化 `exec_process`；构建和测试通过 `exec_process` 的 argv 协议执行，
+  不另外发明与 Codex 无对应关系的生命周期；
+- Control Plane 到独立 Worker 的 `ExecutionGateway`，Control Plane 不执行模型命令；
+- Worker 侧固定参数 Docker 执行、可信 Sandbox Profile 二次校验、CPU、内存、PID、输出、
+  临时目录、只读根文件系统和超时限制；
+- 默认关闭网络，不继承 Host 环境变量，不挂载 Docker Socket；
+- Policy、Approval 与 Sandbox 三个独立边界；审批只授权一次调用，不能提升 Sandbox；
+- 工具批次在任何 Future 派发前完成授权；需要审批时 Task 持久化为
+  `WAITING_APPROVAL`，决定后从原 Step 恢复；
+- `PLANNED -> RUNNING -> Terminal/UNKNOWN` 派发账本和 task attempt fencing；
+- `TurnDiffTracker` 只聚合 Worker 确认的精确 Patch Delta；任意无法证明的进程写入会使
+  本轮差异永久失效，而不是把 `git diff HEAD` 冒充本轮变化。
+
+独立 HTTP Worker、MySQL 审批事实和跨进程 executionId 是 **Infinity 工程适配**。Codex
+公开实现的对应语义位于 Tool Orchestrator、Approval、Sandbox、Unified Exec、apply_patch
+和 Turn Diff Tracker，而不是一个同名远程 Worker 微服务。
 
 ### 验收标准
 
-- 修复 fixture Bug 并通过测试；
+- 修复 fixture Bug 并通过真实 Worker 场景测试；
 - Control Plane 不执行模型命令；
 - 网络默认关闭；
 - Workspace 外写入和 Host Secret 访问被阻止；
 - 高风险操作必须审批；
 - 中断后不残留进程；
-- 最终 Turn Diff 与实际工作区一致。
+- 精确 Turn Diff 与实际已确认 Patch 一致；无法证明时明确返回 `INVALIDATED`。
 
-## 阶段 6：Rollout、Replay 与崩溃恢复
+本轮没有运行 Docker 场景测试，不能把实现完成描述成真实环境验收通过。详细映射与测试矩阵见
+`S5-CODEX-EXECUTION-HARNESS-MAPPING.md` 和 `S5-ACCEPTANCE.md`。
+
+## 阶段 6：Rollout、Replay 与崩溃恢复（实现完成，待真实 MySQL 验收）
 
 ### Codex 对齐目标
 
@@ -214,54 +226,82 @@ Rollback
 SSE Event Resume
 ```
 
-### 范围
+### 已实现范围
 
-- 追加式 Rollout/Event Store；
-- Replay Reconstruction；
-- Context Snapshot 历史；
-- Thread Rollback；
-- Outbox；
-- Artifact Storage；
-- SSE Last-Event-ID；
-- 进程强杀恢复矩阵。
+- 新 Thread 从 `SESSION_META` 开始写入严格 Thread sequence 的 canonical Rollout；历史 Thread
+  明确标记为 `LEGACY_PROJECTION`，不伪造统一事件顺序；
+- Transcript、客户端安全 Item 和工具账本转换为稳定、版本化 Rollout 记录；delta 不作为恢复事实；
+- 纯函数 `RolloutReplayer`、schema 失败关闭、可丢弃 checkpoint 与 `checkpoint + tail` 一致性；
+- Thread Rollback 只追加 marker 并隐藏模型可见历史，不删除 canonical 事实、不补偿外部副作用；
+- Rollback marker、Transcript 可见性、`HISTORY_ROLLED_BACK` Item 和 Outbox 在同一 MySQL
+  事务提交；
+- SSE 以持久化 Item sequence 为游标，支持 `Last-Event-ID` 断线补发；Outbox 只负责提交后唤醒；
+- 已有 Task attempt、Lease、Tool UNKNOWN 和恢复扫描继续承担进程强杀后的执行恢复。
+
+MySQL sequence、事务 Outbox 和多 JVM 锁是 **Infinity 工程适配**。命令输出保持 Codex 公开
+实现的有界结果语义；被预算截断的尾部不会进入 Rollout，也不自由扩展外部 Artifact 输出链。
 
 ### 验收标准
 
 - 任意关键状态点强杀后可恢复；
 - 非幂等工具不重复执行；
 - Replay 重建的模型历史确定一致；
-- SSE 重连不丢失终态事件。
+- SSE 重连不丢失终态事件；
+- Rollback 的 marker、可见性投影、客户端 Item 与 Outbox 要么全部提交，要么全部回滚。
 
-## 阶段 7：Goal、Plan 与任务纠偏
+本轮没有运行 MySQL/Testcontainers 强杀矩阵，不能把代码审计或编译表述成数据库验收通过。详细
+映射与测试矩阵见 `S6-CODEX-ROLLOUT-MAPPING.md` 和 `S6-ACCEPTANCE.md`。
+
+## 阶段 7：Goal、Plan 与长任务延续（实现完成，待场景验收）
 
 ### Codex 对齐目标
 
 ```text
-Plan Item
-Turn/Task Instructions
-Steer
-Progress Update
-Completion Decision
+Goal Extension
+create_goal / get_goal / update_goal
+Thread Goal State
+Goal Accounting
+Internal Context Steering
+Idle Continuation
+update_plan
 ```
 
-### 范围
+### 已实现范围
 
-- 持久化 Goal、约束、用户确认事实和 Goal Revision；
-- Plan Item、进度和未完成事项；
-- Steer 引起的目标修订与计划失效；
-- 每个安全点进行 Goal Checkpoint；
-- 完成前根据当前 Goal、约束和验证事实作出终止裁决；
-- 长任务漂移检测和可解释的纠偏事件。
+- 一个 Thread 当前最多一个跨 Turn Goal，状态严格保持 Codex 当前公开的
+  `ACTIVE/PAUSED/BLOCKED/USAGE_LIMITED/BUDGET_LIMITED/COMPLETE`；
+- `create_goal/get_goal/update_goal` 和 `update_plan` 工具契约；`create_goal` 是否适用由工具说明
+  和系统/开发者指令约束，不增加关键词意图识别器；
+- 模型只能用 `update_goal` 写 `COMPLETE` 或 `BLOCKED`，暂停、恢复和受限状态由用户或系统控制；
+- Goal/Plan 当前投影与 canonical Rollout 同事务提交；`goalId + revision`、task attempt 和
+  稳定 usage eventId 防止旧执行者晚到覆盖；
+- 每个模型 Step 在 World State 中冻结 Goal identity；模型采样完成后按该 goalId 幂等记账；
+- 达到显式 Token 预算时转为 `BUDGET_LIMITED`，并把预算提示作为
+  `INTERNAL_CONTEXT` 投递到当前 Turn 的下一个安全采样点；
+- ACTIVE Goal 在 Thread idle 后通过正常 Submission、Task、Lease、Harness 启动内部 continuation Turn；
+- 用户更新 objective 时，活动 Turn 收到带 expectedTurnId 的内部 Steer；空闲 Thread 启动
+  continuation。内部上下文与真实 `USER` Transcript/Item 明确区分；
+- `update_plan` 保存 Task 当前完整步骤快照，最多一个 `IN_PROGRESS`；Plan 为空或完成不自动结束 Task。
+- Harness 通过 Turn Error 生命周期扩展停止活动 Goal：明确硬额度进入 `USAGE_LIMITED`，其他
+  不可重试或重试耗尽错误进入 `BLOCKED`；普通 429 与硬额度结构化错误严格分离。
 
-其中，结构化 Goal、Definition of Done 和跨 JVM 持久化裁决属于 **Infinity 工程适配**；它们参考 Codex 的计划、Steer、上下文延续和完成判断语义，不描述为 Codex 已公开的同名组件。
+Goal revision、MySQL 投影、跨 JVM continuation 去重和 `INTERNAL_CONTEXT` 持久化分类是
+**Infinity 工程适配**。本阶段没有自行增加 Definition of Done 引擎、语义漂移评分器、意图
+分类器或通用完成合同；Codex 当前通过 Goal 工具说明、内部 contextual fragment、状态机和后续
+Turn 延续共同约束长任务，而最终事实质量仍需要工具结果和场景评测验证。
 
 ### 验收标准
 
-- Goal 修改、暂停、恢复和完成裁决可重放；
-- Steer 后旧计划不会继续作为当前事实执行；
-- 恢复后可以重建当前 Goal、约束和未完成 Plan；
-- 缺少必要用户输入时进入显式等待状态，不伪装完成；
-- 工具成功不等于任务完成，必须单独通过完成条件裁决。
+- Goal 创建、部分更新、暂停、恢复、预算触达、完成和清除均有 canonical 记录与当前投影；
+- objective 更新在活动 Turn 中形成内部 Steer，在 idle 时形成新 continuation Turn；
+- 恢复后 ACTIVE Goal 可重新进入正常 Runtime，非 ACTIVE Goal 不自动继续；
+- 同一个 usage event 不重复计费，旧 goalId 的晚到用量不污染新 Goal；
+- 模型不能把预算耗尽或单次工具成功直接当作目标完成；只有显式 `update_goal COMPLETE` 才结束 Goal；
+- Plan 完成不等于 Task 或 Goal 完成。
+- 终止性 Turn Error 必须停止同一采样 Goal，旧 Turn 不得阻塞后来替换的新 Goal。
+
+本轮没有执行真实模型长时间场景测试；阶段七只能声明实现收口，不能声明与 Codex 产品质量等价。
+详细映射与测试矩阵见 `S7-CODEX-GOAL-MAPPING.md` 和 `S7-ACCEPTANCE.md`。
 
 ## 阶段 8：Context Compaction
 

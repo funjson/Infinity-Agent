@@ -1,7 +1,17 @@
 package dev.infinityagent.store.mysql.config;
 
-import dev.infinityagent.store.mysql.repository.MySqlAgentStateStore;
+import dev.infinityagent.goal.plan.PlanStore;
+import dev.infinityagent.goal.store.GoalStore;
+import dev.infinityagent.rollout.history.ThreadRollbackStore;
+import dev.infinityagent.rollout.store.RolloutStore;
 import dev.infinityagent.runtime.store.AgentStateStore;
+import dev.infinityagent.store.mysql.repository.MySqlApprovalStore;
+import dev.infinityagent.store.mysql.repository.MySqlAgentStateStore;
+import dev.infinityagent.store.mysql.repository.MySqlEventOutboxStore;
+import dev.infinityagent.store.mysql.repository.MySqlGoalStore;
+import dev.infinityagent.store.mysql.repository.MySqlPlanStore;
+import dev.infinityagent.store.mysql.repository.MySqlRolloutStore;
+import dev.infinityagent.store.mysql.repository.MySqlThreadRollbackStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -27,5 +37,102 @@ public class MySqlStoreConfiguration {
             PlatformTransactionManager transactionManager
     ) {
         return new MySqlAgentStateStore(jdbcTemplate, new TransactionTemplate(transactionManager));
+    }
+
+    /**
+     * 创建 canonical Rollout 的 MySQL 追加与 Replay 存储。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return Rollout 存储端口
+     */
+    @Bean
+    RolloutStore rolloutStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlRolloutStore(jdbcTemplate, new TransactionTemplate(transactionManager));
+    }
+
+    /**
+     * 创建 Agent Item Outbox 的认领与确认存储。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return MySQL Outbox 存储
+     */
+    @Bean
+    MySqlEventOutboxStore eventOutboxStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlEventOutboxStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建 Tool Approval 请求与决定的 MySQL 原子存储。
+     */
+    @Bean
+    MySqlApprovalStore approvalStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlApprovalStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建追加回滚标记并同步更新模型可见投影的 MySQL 存储。
+     */
+    @Bean
+    ThreadRollbackStore threadRollbackStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlThreadRollbackStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建将 Goal 当前投影与 canonical Rollout 同事务提交的 MySQL Store。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return Goal 持久化端口
+     */
+    @Bean
+    GoalStore goalStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlGoalStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    /**
+     * 创建将 update_plan 完整快照与 canonical Rollout 同事务提交的 MySQL Store。
+     *
+     * @param jdbcTemplate JDBC 操作模板
+     * @param transactionManager Spring 事务管理器
+     * @return Plan 持久化端口
+     */
+    @Bean
+    PlanStore planStore(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
+    ) {
+        return new MySqlPlanStore(
+                jdbcTemplate,
+                new TransactionTemplate(transactionManager)
+        );
     }
 }

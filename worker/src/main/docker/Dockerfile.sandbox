@@ -1,0 +1,8 @@
+ARG SANDBOX_BASE_IMAGE
+FROM ${SANDBOX_BASE_IMAGE}
+
+COPY target/infinity-agent-worker.jar /opt/infinity/worker.jar
+COPY --chmod=0555 src/main/docker/infinity-sandbox-patch /opt/infinity/bin/infinity-sandbox-patch
+
+# 容器运行时由 DockerCliExecutionGateway 强制指定非 root UID、只读根文件系统和资源边界。
+WORKDIR /workspace
